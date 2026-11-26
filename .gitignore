@@ -1,0 +1,12 @@
+.hackathon.env
+.env
+__pycache__/
+.venv/
+outputs/
+checkpoints/
+submissions/
+archives/
+wandb/
+.trackio/
+*.safetensors
+.DS_Store
