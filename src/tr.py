@@ -615,6 +615,11 @@ def cmd_train(a):
     repo = f"{user}/hk-tr-{a.run}"
     print("RUN", a.run, "->", repo, vars(a), flush=True)
     train, hold = load_data(clean=not a.no_clean)
+    if a.drop_noisy > 0:
+        bad = load_noisy(a.noisy_repo, a.drop_noisy, a.drop_noisy_extra)
+        before = {lg: len(v) for lg, v in train.items()}
+        train = {lg: [r for r in v if h(lg, r["fr"], r["x"]) not in bad] for lg, v in train.items()}
+        print("DROP_NOISY", a.drop_noisy, a.drop_noisy_extra, before, "->", {lg: len(v) for lg, v in train.items()}, flush=True)
     tok, model = load_base()
     cfg = LoraConfig(r=a.r, lora_alpha=int(a.alpha) if float(a.alpha).is_integer() else a.alpha, lora_dropout=a.dropout, bias="none", task_type="CAUSAL_LM",
                      target_modules=lora_targets(model, a.modules, a.layers))
@@ -637,12 +642,32 @@ def cmd_train(a):
     im_end = tok.convert_tokens_to_ids("<|im_end|>")
     boost = {lg: [r for r in train[lg] if r["domain"] == "flores"] for lg in LANGS}
     anchors_tr, anchors_hold = load_anchors(a.anchors)
+    if a.eval_anchors and not a.anchors:  # mesure seule : aucune sortie du modèle de base n'entre dans l'entraînement
+        anchors_tr, anchors_hold = {}, load_anchors(a.eval_anchors)[1]
+    print("ENTRAINEMENT ancres:", "oui" if anchors_tr else "NON (données officielles seules)", flush=True)
     akinds = sorted(anchors_tr)
     aw = [KIND_W.get(k, 1) for k in akinds]
     order = {lg: [] for lg in LANGS}
     epochs = {lg: 0 for lg in LANGS}
 
+    by_src = {lg: defaultdict(list) for lg in LANGS}
+    for lg in LANGS:
+        for r in train[lg]:
+            by_src[lg][r["source"]].append(r)
+    src_names = {lg: sorted(by_src[lg]) for lg in LANGS}
+    src_w = {lg: [len(by_src[lg][sn]) ** a.src_temp for sn in src_names[lg]] for lg in LANGS}
+    src_order = {lg: {sn: [] for sn in src_names[lg]} for lg in LANGS}
+    if a.src_temp != 1.0:
+        print("SRC_TEMP", a.src_temp, {lg: {sn: round(w / sum(src_w[lg]), 3) for sn, w in zip(src_names[lg], src_w[lg])} for lg in LANGS}, flush=True)
+
     def next_row(lg):
+        if a.src_temp != 1.0:  # source tirée selon taille^alpha, puis parcours sans remise dans la source
+            sn = rng.choices(src_names[lg], src_w[lg])[0]
+            od = src_order[lg][sn]
+            if not od:
+                od.extend(range(len(by_src[lg][sn])))
+                rng.shuffle(od)
+            return by_src[lg][sn][od.pop()]
         if not order[lg]:
             order[lg] = list(range(len(train[lg])))
             rng.shuffle(order[lg])
@@ -722,7 +747,12 @@ def cmd_train(a):
             hb = ob.last_hidden_state if hasattr(ob, "last_hidden_state") else ob[0]
             lb = F.log_softmax(head(hb[:, :-1][sel[anc]]).float(), -1)
         ll = F.log_softmax(head(hs[:, :-1][sel_an]).float(), -1)
-        total = total + a.kl * (lb.exp() * (lb - ll)).sum()
+        kl = (lb.exp() * (lb - ll)).sum(-1)
+        if a.kl_front:
+            kf, wf = a.kl_front.split(",")
+            pos = torch.cumsum(sel_an.long(), dim=1)[sel_an]  # rang du jeton dans la réponse (1 = premier)
+            kl = kl * torch.where(pos <= int(kf), float(wf), 1.0)
+        total = total + a.kl * kl.sum()
         return total / sel.sum()
 
     def slow_loss(ids, att, lab, anc=None):
@@ -831,6 +861,13 @@ def cmd_eval(a):
                 if "lora_B" in name:
                     prm.data[:, a.rank_trunc:] = 0
             print("RANK_TRUNC", a.rank_trunc, flush=True)
+        if a.lines:
+            la, lb = (float(v) for v in a.lines.split(","))
+            for name, prm in model.named_parameters():
+                m_ = re.search(r"\.layers\.(\d+)\.", name)
+                if "lora_B" in name and m_:
+                    prm.data.mul_(la + lb * int(m_.group(1)) / 23)
+            print("LINES", la, lb, flush=True)
         if a.scale != 1.0:  # dilution : ΔW multiplié par scale
             for name, prm in model.named_parameters():
                 if "lora_B" in name:
@@ -839,7 +876,7 @@ def cmd_eval(a):
         model = model.merge_and_unload()
         print("MERGE dans les poids", next(model.parameters()).dtype, flush=True)
     _, anchors_hold = load_anchors(a.anchors)
-    res, preds = evaluate(model, tok, hold, a.eval_n, tag=f"{a.adapter} x{a.scale} pad={a.pad} drop={a.drop} trunc={a.rank_trunc} merge={a.merge} tpl={a.template} sys={bool(a.system)} T={a.temperature}", anchors_hold=anchors_hold if (a.pad != "stress" and a.temperature == 0) else None,
+    res, preds = evaluate(model, tok, hold, a.eval_n, tag=f"{a.adapter} x{a.scale} pad={a.pad} drop={a.drop} trunc={a.rank_trunc} merge={a.merge} tpl={a.template} sys={bool(a.system)} T={a.temperature} lines={a.lines}", anchors_hold=anchors_hold if (a.pad != "stress" and a.temperature == 0) else None,
                           guard_n=150, pad=a.pad, x2fr=a.pad != "stress" and not a.template, template=a.template, system=a.system or None)
     if a.adapter == "none":
         user = HfApi().whoami()["name"]
@@ -849,6 +886,95 @@ def cmd_eval(a):
         Path("preds.json").write_text(json.dumps({"metrics": res, "preds": preds}, ensure_ascii=False, indent=1), encoding="utf-8")
         api.upload_file(path_or_fileobj="preds.json", path_in_repo="preds.json", repo_id=repo)
     print("JOB_OK", flush=True)
+
+
+def cmd_score(a):
+    """Perte moyenne par jeton de chaque paire d'entraînement (fr -> x, gabarit du bench) sous un adapter de traduction :
+    les paires mal alignées ou bruitées ressortent avec une perte très élevée. Résultat poussé dans un dataset privé."""
+    import torch
+    import torch.nn.functional as F
+    from huggingface_hub import HfApi
+    from peft import PeftModel
+
+    train, _ = load_data()
+    tok, model = load_base()
+    model = PeftModel.from_pretrained(model, a.adapter)
+    model.eval()
+    core = model.base_model.model
+    inner, head = core.model, core.lm_head
+    rows = [(lg, r) for lg in LANGS for r in train[lg]]
+    out, t0 = [], time.time()
+    for c0 in range(0, len(rows), 20000):
+        chunk = rows[c0:c0 + 20000]
+        pi = tok([build_prompt("fr", lg, r["fr"]) for lg, r in chunk], add_special_tokens=False)["input_ids"]
+        ti = tok([r["x"] for _, r in chunk], add_special_tokens=False)["input_ids"]
+        order = sorted(range(len(chunk)), key=lambda i: len(pi[i]) + len(ti[i]))
+        b = []
+        def flush():
+            if not b:
+                return
+            L = max(len(pi[i]) + len(ti[i]) for i in b)
+            L = -(-L // 64) * 64
+            ids = torch.full((len(b), L), tok.pad_token_id, dtype=torch.long)
+            att = torch.zeros((len(b), L), dtype=torch.long)
+            lab = torch.full((len(b), L), -100, dtype=torch.long)
+            for j, i in enumerate(b):
+                n = len(pi[i]) + len(ti[i])
+                ids[j, :n] = torch.tensor(pi[i] + ti[i])
+                att[j, :n] = 1
+                lab[j, len(pi[i]):n] = torch.tensor(ti[i])
+            ids, att, lab = ids.cuda(), att.cuda(), lab.cuda()
+            with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+                hs = inner(input_ids=ids, attention_mask=att).last_hidden_state
+                sel = lab[:, 1:] != -100
+                nll = F.cross_entropy(head(hs[:, :-1][sel]).float(), lab[:, 1:][sel], reduction="none")
+            rowi = sel.nonzero()[:, 0]
+            tot = torch.zeros(len(b), device="cuda").index_add_(0, rowi, nll)
+            cnt = sel.sum(1).clamp(min=1)
+            for j, i in enumerate(b):
+                lg, r = chunk[i]
+                out.append({"k": h(lg, r["fr"], r["x"]), "lang": lg, "source": r["source"], "nll": round(float(tot[j] / cnt[j]), 4), "n": int(cnt[j])})
+            b.clear()
+        for i in order:
+            n = len(pi[i]) + len(ti[i])
+            if n > 512 or not ti[i]:
+                continue
+            if b and (len(b) + 1) * (-(-n // 64) * 64) > a.tok_budget:
+                flush()
+            b.append(i)
+        flush()
+        print(f"SCORE {len(out)}/{len(rows)} {time.time() - t0:.0f}s", flush=True)
+    stats = defaultdict(list)
+    for o in out:
+        stats[(o["lang"], o["source"])].append(o["nll"])
+    for k_, v in sorted(stats.items()):
+        v.sort()
+        print("SCORE_STAT", k_, len(v), "médiane", round(v[len(v) // 2], 2), "q90", round(v[int(len(v) * 0.9)], 2), "q97", round(v[int(len(v) * 0.97)], 2), flush=True)
+    with open("scores.jsonl", "w", encoding="utf-8") as f:
+        for o in out:
+            f.write(json.dumps(o) + "\n")
+    api = HfApi()
+    repo = f"{api.whoami()['name']}/hk-scores"
+    api.create_repo(repo, repo_type="dataset", private=True, exist_ok=True)
+    api.upload_file(path_or_fileobj="scores.jsonl", path_in_repo="scores.jsonl", repo_id=repo, repo_type="dataset")
+    print("JOB_OK", repo, flush=True)
+
+
+def load_noisy(repo: str, frac: float, extra: str = "") -> set:
+    """Clés des paires à écarter : la fraction de plus forte perte dans chaque (langue, source)."""
+    from huggingface_hub import hf_hub_download
+
+    ex = dict((kv.split("=")[0], float(kv.split("=")[1])) for kv in extra.split(",") if kv)
+    groups = defaultdict(list)
+    with open(hf_hub_download(repo, "scores.jsonl", repo_type="dataset"), encoding="utf-8") as f:
+        for line in f:
+            o = json.loads(line)
+            groups[(o["lang"], o["source"])].append((o["nll"], o["k"]))
+    bad = set()
+    for (lg, src), v in groups.items():
+        v.sort(reverse=True)
+        bad.update(k_ for _, k_ in v[: int(len(v) * ex.get(src, frac))])
+    return bad
 
 
 def cmd_anchors_tpl(a):
@@ -993,9 +1119,15 @@ def main():
     t.add_argument("--seed", type=int, default=0)
     t.add_argument("--init", default="")
     t.add_argument("--anchors", default="")
+    t.add_argument("--eval-anchors", default="")
     t.add_argument("--p-anchor", type=float, default=0.2)
     t.add_argument("--anchor-max", type=int, default=96)
     t.add_argument("--kl", type=float, default=0.0)
+    t.add_argument("--kl-front", default="")
+    t.add_argument("--src-temp", type=float, default=1.0)
+    t.add_argument("--drop-noisy", type=float, default=0.0)
+    t.add_argument("--drop-noisy-extra", default="")
+    t.add_argument("--noisy-repo", default="TomClv/hk-scores")
     t.add_argument("--left-pad", type=int, default=0)
     t.add_argument("--p-left-pad", type=float, default=0.5)
     t.set_defaults(fn=cmd_train)
@@ -1010,9 +1142,14 @@ def main():
     e.add_argument("--merge", action="store_true")
     e.add_argument("--template", type=int, default=0)
     e.add_argument("--temperature", type=float, default=0.0)
+    e.add_argument("--lines", default="")
     e.add_argument("--system", default="")
     e.add_argument("--pad", choices=("auto", "exact", "padded", "stress"), default="auto")
     e.set_defaults(fn=cmd_eval)
+    sc_ = sub.add_parser("score")
+    sc_.add_argument("--adapter", required=True)
+    sc_.add_argument("--tok-budget", type=int, default=10000)
+    sc_.set_defaults(fn=cmd_score)
     g = sub.add_parser("anchors")
     g.add_argument("--scale", type=float, default=1.0)
     g.add_argument("--max-new", type=int, default=96)
