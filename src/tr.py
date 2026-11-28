@@ -158,7 +158,7 @@ def load_data(clean: bool = True):
     return train, hold
 
 
-def eval_items(hold, n: int):
+def eval_items(hold, n: int, x2fr: bool = True):
     """n paires 'gen' + n//3 paires flores par langue, dans les deux sens."""
     items = []
     for lg in LANGS:
@@ -166,7 +166,7 @@ def eval_items(hold, n: int):
         flo = [r for r in hold[lg] if r["kind"] == "flores"][: max(1, n // 3)]
         for j, r in enumerate(gen + flo):
             items.append({"lang": lg, "dir": "fr2x", "src": "fr", "tgt": lg, "text": r["fr"], "ref": r["x"], "kind": r["kind"], "source": r["source"]})
-            if j < n // 4:  # le bench ne mesure que fr -> x : le sens retour reste un simple témoin
+            if x2fr and j < n // 4:  # le bench ne mesure que fr -> x : le sens retour reste un simple témoin
                 items.append({"lang": lg, "dir": "x2fr", "src": lg, "tgt": "fr", "text": r["x"], "ref": r["fr"], "kind": r["kind"], "source": r["source"]})
     return items
 
@@ -271,11 +271,11 @@ def generate(model, tok, prompts, bs: int, exact: bool):
     return outs
 
 
-def evaluate(model, tok, hold, n: int, bs: int = 64, tag: str = ""):
+def evaluate(model, tok, hold, n: int, bs: int = 64, tag: str = "", x2fr: bool = True, show: int = 14):
     from sacrebleu.metrics import CHRF
 
     model.eval()
-    items = eval_items(hold, n)
+    items = eval_items(hold, n, x2fr)
     prompts = [build_prompt(it["src"], it["tgt"], it["text"]) for it in items]
     t0 = time.time()
     # le remplissage à gauche change-t-il la sortie (couches à état récurrent) ?
@@ -307,7 +307,7 @@ def evaluate(model, tok, hold, n: int, bs: int = 64, tag: str = ""):
     res["score_all"] = round(sum(gains) / 3, 3)
     res["score_fr2x"] = round(sum(res[lg]["gain_fr2x"] for lg in LANGS) / 3, 3)
     print("METRICS_JSON " + json.dumps(res, ensure_ascii=False), flush=True)
-    for i in list(range(0, len(items), max(1, len(items) // 14)))[:14]:
+    for i in list(range(0, len(items), max(1, len(items) // show)))[:show]:
         print(f"  [{items[i]['lang']} {items[i]['dir']} {items[i]['source']}] SRC {items[i]['text'][:110]!r}\n     HYP {hyps[i][:110]!r}\n     REF {items[i]['ref'][:110]!r}", flush=True)
     preds = [dict(it, hyp=hy) for it, hy in zip(items, hyps)]
     model.train()
@@ -341,12 +341,21 @@ def cmd_train(a):
     lw = [float(w.get(lg, 1)) for lg in LANGS]
     im_end = tok.convert_tokens_to_ids("<|im_end|>")
     boost = {lg: [r for r in train[lg] if r["domain"] == "flores"] for lg in LANGS}
+    order = {lg: [] for lg in LANGS}
+    epochs = {lg: 0 for lg in LANGS}
+
+    def next_row(lg):
+        if not order[lg]:
+            order[lg] = list(range(len(train[lg])))
+            rng.shuffle(order[lg])
+            epochs[lg] += 1
+        return train[lg][order[lg].pop()]
 
     def pool(n=4096):
         ex = []
         while len(ex) < n:
             lg = rng.choices(LANGS, lw)[0]
-            r = rng.choice(boost[lg]) if boost[lg] and rng.random() < a.p_flores else rng.choice(train[lg])
+            r = rng.choice(boost[lg]) if boost[lg] and rng.random() < a.p_flores else next_row(lg)
             if rng.random() < a.p_to_x:
                 s, t, x, y = "fr", lg, r["fr"], r["x"]
             else:
@@ -410,7 +419,7 @@ def cmd_train(a):
 
     budget = a.minutes * 60
     t0 = time.time()
-    step, seen_tok, ema, last_log, last_save = 0, 0, None, t0, t0
+    step, seen_tok, ema, last_log, last_save, last_eval = 0, 0, None, t0, t0, t0
     out = Path("out") / a.run
     model.train()
     done = False
@@ -454,9 +463,14 @@ def cmd_train(a):
             if a.save_min and time.time() - last_save > a.save_min * 60:
                 last_save = time.time()
                 save_and_push(model, out, repo, f"checkpoint step {step} ema {ema:.3f}")
+            if a.eval_every_min and time.time() - last_eval > a.eval_every_min * 60:
+                te = time.time()
+                evaluate(model, tok, hold, a.eval_mid_n, tag=f"mid step {step} t {el/60:.0f}min epochs {epochs}", x2fr=False, show=3)
+                t0 += time.time() - te  # l'éval ne consomme pas le budget d'entraînement
+                last_eval = last_save = last_log = time.time()
         if not done:
             batches = pool()
-    meta = {"run": a.run, "steps": step, "tokens": seen_tok, "train_min": round((time.time() - t0) / 60, 1), "ema_loss": ema, "args": {k: v for k, v in vars(a).items() if k != "fn"}}
+    meta = {"run": a.run, "epochs": epochs, "steps": step, "tokens": seen_tok, "train_min": round((time.time() - t0) / 60, 1), "ema_loss": ema, "args": {k: v for k, v in vars(a).items() if k != "fn"}}
     print("TRAIN_DONE", json.dumps(meta), flush=True)
     save_and_push(model, out, repo, f"final step {step} ema {ema:.3f}", {"hk_meta.json": meta})
     if a.eval_n:
@@ -512,6 +526,8 @@ def main():
     t.add_argument("--p-flores", type=float, default=0.0)
     t.add_argument("--no-clean", action="store_true")
     t.add_argument("--save-min", type=float, default=5)
+    t.add_argument("--eval-every-min", type=float, default=0)
+    t.add_argument("--eval-mid-n", type=int, default=40)
     t.add_argument("--eval-n", type=int, default=150)
     t.add_argument("--seed", type=int, default=0)
     t.set_defaults(fn=cmd_train)
