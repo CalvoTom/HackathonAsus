@@ -189,12 +189,21 @@ STD = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_pro
 EXTRA = ("in_proj_qkv", "in_proj_z", "out_proj")
 
 
-def lora_targets(model, modules: str):
+def lora_targets(model, modules: str, layers: str = ""):
+    """modules : std (attention + MLP), all (+ linear-attention), attn (attention + linear-attention, sans MLP), softmax (attention seule).
+    layers : "8-23" pour ne toucher que ces couches (les couches basses restent celles du modèle de base)."""
     import torch
 
-    suffixes = STD + (EXTRA if modules == "all" else ())
+    sets = {"std": STD, "all": STD + EXTRA, "attn": STD[:4] + EXTRA, "softmax": STD[:4], "mlp": STD[4:]}
+    suffixes = sets[modules]
+    lo, hi = (int(v) for v in layers.split("-")) if layers else (0, 10 ** 6)
+
+    def layer_ok(n):
+        m_ = re.search(r"\.layers\.(\d+)\.", n)
+        return bool(m_) and lo <= int(m_.group(1)) <= hi
+
     names = [n for n, m in model.named_modules()
-             if isinstance(m, torch.nn.Linear) and ".layers." in n and n.split(".")[-1] in suffixes
+             if isinstance(m, torch.nn.Linear) and layer_ok(n) and n.split(".")[-1] in suffixes
              and not any(k in n for k in ("visual", "vision", "mtp"))]
     if not names:
         print("LINEAR MODULES", [n for n, m in model.named_modules() if isinstance(m, torch.nn.Linear)][:80])
@@ -534,7 +543,7 @@ def cmd_train(a):
     train, hold = load_data(clean=not a.no_clean)
     tok, model = load_base()
     cfg = LoraConfig(r=a.r, lora_alpha=a.alpha, lora_dropout=a.dropout, bias="none", task_type="CAUSAL_LM",
-                     target_modules=lora_targets(model, a.modules))
+                     target_modules=lora_targets(model, a.modules, a.layers))
     if a.init:  # reprise : on continue l'entraînement d'un adapter existant (mêmes modules, même rang)
         from peft import PeftModel
 
@@ -589,7 +598,7 @@ def cmd_train(a):
             else:
                 t = t + [im_end]
             if t and len(p) + len(t) <= a.max_len:
-                seqs.append((p, t))
+                seqs.append((p, t, e[3]))
         seqs.sort(key=lambda s: len(s[0]) + len(s[1]))
         batches, cur = [], []
         for s in seqs:
@@ -606,34 +615,47 @@ def cmd_train(a):
         return batches
 
     def tensors(b):
-        L = max(len(p) + len(t) for p, t in b)
+        L = max(len(p) + len(t) for p, t, _ in b)
         if a.pad_mult:
             L = -(-L // a.pad_mult) * a.pad_mult
         ids = torch.full((len(b), L), tok.pad_token_id, dtype=torch.long)
         lab = torch.full((len(b), L), -100, dtype=torch.long)
         att = torch.zeros((len(b), L), dtype=torch.long)
-        for i, (p, t) in enumerate(b):
+        for i, (p, t, _) in enumerate(b):
             n = len(p) + len(t)
             ids[i, :n] = torch.tensor(p + t)
             lab[i, len(p):n] = torch.tensor(t)
             att[i, :n] = 1
-        return ids.cuda(), att.cuda(), lab.cuda()
+        return ids.cuda(), att.cuda(), lab.cuda(), torch.tensor([x[2] for x in b], dtype=torch.bool).cuda()
 
     fast = [inner is not None and head is not None]
 
-    def fast_loss(ids, att, lab):
+    def fast_loss(ids, att, lab, anc=None):
         out = inner(input_ids=ids, attention_mask=att)
         hs = out.last_hidden_state if hasattr(out, "last_hidden_state") else out[0]
         sel = lab[:, 1:] != -100
-        return F.cross_entropy(head(hs[:, :-1][sel]).float(), lab[:, 1:][sel])
+        if not a.kl or anc is None or not bool(anc.any()):
+            return F.cross_entropy(head(hs[:, :-1][sel]).float(), lab[:, 1:][sel])
+        # ancres : KL(base || adapter) sur toute la distribution, pas seulement le jeton choisi par la base
+        sel_tr, sel_an = sel & ~anc[:, None], sel & anc[:, None]
+        total = hs.new_zeros((), dtype=torch.float32)
+        if bool(sel_tr.any()):
+            total = total + F.cross_entropy(head(hs[:, :-1][sel_tr]).float(), lab[:, 1:][sel_tr], reduction="sum")
+        with torch.no_grad(), model.disable_adapter():
+            ob = inner(input_ids=ids[anc], attention_mask=att[anc])
+            hb = ob.last_hidden_state if hasattr(ob, "last_hidden_state") else ob[0]
+            lb = F.log_softmax(head(hb[:, :-1][sel[anc]]).float(), -1)
+        ll = F.log_softmax(head(hs[:, :-1][sel_an]).float(), -1)
+        total = total + a.kl * (lb.exp() * (lb - ll)).sum()
+        return total / sel.sum()
 
-    def slow_loss(ids, att, lab):
+    def slow_loss(ids, att, lab, anc=None):
         return model(input_ids=ids, attention_mask=att, labels=lab).loss
 
     batches = pool()
     if fast[0]:  # contrôle : la perte rapide (logits sur la cible seule) doit égaler la perte standard
         try:
-            ids, att, lab = tensors(batches[0][:4])
+            ids, att, lab, anc = tensors(batches[0][:4])
             with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
                 lf, ls = fast_loss(ids, att, lab).item(), slow_loss(ids, att, lab).item()
             fast[0] = abs(lf - ls) < 0.02 * max(1.0, abs(ls))
@@ -660,10 +682,10 @@ def cmd_train(a):
             lr = a.lr * warm * (a.lr_floor + (1 - a.lr_floor) * 0.5 * (1 + math.cos(math.pi * prog)))
             for g in opt.param_groups:
                 g["lr"] = lr
-            ids, att, lab = tensors(b)
+            ids, att, lab, anc = tensors(b)
             try:
                 with torch.autocast("cuda", dtype=torch.bfloat16):
-                    loss = loss_fn(ids, att, lab)
+                    loss = loss_fn(ids, att, lab, anc)
                 loss.backward()
             except torch.OutOfMemoryError:
                 loss = None
@@ -691,6 +713,7 @@ def cmd_train(a):
                 save_and_push(model, out, repo, f"checkpoint step {step} ema {ema:.3f}")
             if a.eval_every_min and time.time() - last_eval > a.eval_every_min * 60:
                 te = time.time()
+                save_and_push(model, out, repo, f"checkpoint step {step} ema {ema:.3f} (évalué)")
                 evaluate(model, tok, hold, a.eval_mid_n, tag=f"mid step {step} t {el/60:.0f}min epochs {epochs}", x2fr=False, show=3,
                          anchors_hold=anchors_hold, guard_n=60)
                 t0 += time.time() - te  # l'éval ne consomme pas le budget d'entraînement
@@ -715,7 +738,7 @@ def cmd_eval(a):
     if a.adapter != "none":
         from peft import PeftModel
 
-        model = PeftModel.from_pretrained(model, a.adapter)
+        model = PeftModel.from_pretrained(model, a.adapter, revision=a.revision or None)
         if a.scale != 1.0:  # dilution : ΔW multiplié par scale
             for name, prm in model.named_parameters():
                 if "lora_B" in name:
@@ -851,7 +874,8 @@ def main():
     t.add_argument("--r", type=int, default=32)
     t.add_argument("--alpha", type=float, default=64)
     t.add_argument("--dropout", type=float, default=0.0)
-    t.add_argument("--modules", choices=("std", "all"), default="std")
+    t.add_argument("--modules", choices=("std", "all", "attn", "softmax", "mlp"), default="std")
+    t.add_argument("--layers", default="")
     t.add_argument("--lr", type=float, default=2e-4)
     t.add_argument("--lr-floor", type=float, default=0.05)
     t.add_argument("--wd", type=float, default=0.0)
@@ -875,12 +899,14 @@ def main():
     t.add_argument("--anchors", default="")
     t.add_argument("--p-anchor", type=float, default=0.2)
     t.add_argument("--anchor-max", type=int, default=96)
+    t.add_argument("--kl", type=float, default=0.0)
     t.set_defaults(fn=cmd_train)
     e = sub.add_parser("eval")
     e.add_argument("--adapter", default="none")
     e.add_argument("--eval-n", type=int, default=150)
     e.add_argument("--anchors", default="")
     e.add_argument("--scale", type=float, default=1.0)
+    e.add_argument("--revision", default="")
     e.set_defaults(fn=cmd_eval)
     g = sub.add_parser("anchors")
     g.add_argument("--scale", type=float, default=1.0)
