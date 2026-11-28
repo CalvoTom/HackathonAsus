@@ -167,11 +167,12 @@ def val_examples(tok, val, n_per: int):
     return [(k, e) for k, e in zip(keys, encode_many(tok, items, 0))]
 
 
-def collate(batch, pad_id):
-    """batch = (ids, longueur du prompt, positions de forme) -> tenseurs, remplissage à droite."""
+def collate(batch, pad_id, pad_mult: int = 64):
+    """batch = (ids, longueur du prompt, positions de forme) -> tenseurs, remplissage à droite. Longueur arrondie au
+    multiple de 64 : les noyaux Triton de flash-linear-attention sont recompilés à chaque nouvelle forme."""
     import torch
 
-    L = max(len(e[0]) for e in batch)
+    L = -(-max(len(e[0]) for e in batch) // pad_mult) * pad_mult
     ids = torch.full((len(batch), L), pad_id, dtype=torch.long)
     lab = torch.full((len(batch), L), -100, dtype=torch.long)
     wf = torch.zeros((len(batch), L), dtype=torch.bool)
@@ -377,8 +378,10 @@ def cmd_train(a):
         now = clock["pause_at"] or time.time()
         return now - clock["t0"] - clock["paused"]
 
-    def lr_factor(_step):
-        p = min(1.0, elapsed() / (a.minutes * 60))
+    total_steps = len(flat) // (a.bs * a.accum)
+
+    def lr_factor(step):  # cosinus sur la plus avancée des deux progressions : budget temps ou données (--stream)
+        p = min(1.0, max(elapsed() / (a.minutes * 60), step / max(1, total_steps)))
         if p < a.warmup:
             return max(p / a.warmup, 1e-3)
         return 0.5 * (1 + math.cos(math.pi * (p - a.warmup) / (1 - a.warmup)))
