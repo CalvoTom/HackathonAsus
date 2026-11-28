@@ -409,7 +409,14 @@ def cmd_train(a):
                      target_modules=tr.lora_targets(model, a.modules, a.layers), use_dora=bool(a.dora))
     # option : lora_A contrainte aux directions d'entrée peu utilisées par la base sur des phrases françaises officielles
     nbases = tr.null_bases(model, tok, train, sorted(cfg.target_modules), a.null_seq, a.null_eps, a.null_kmin) if a.null_eps > 0 else None
-    model = get_peft_model(model, cfg)
+    if a.init:  # reprise d'un adapter existant (mêmes modules, même rang) : repo@révision
+        from peft import PeftModel
+
+        irepo, _, irev = a.init.partition("@")
+        model = PeftModel.from_pretrained(model, irepo, revision=irev or None, is_trainable=True)
+        print("INIT depuis", a.init, flush=True)
+    else:
+        model = get_peft_model(model, cfg)
     model.print_trainable_parameters()
     assert not getattr(model.peft_config["default"], "modules_to_save", None)
     proj = []
@@ -669,6 +676,7 @@ def main():
     t.add_argument("--eval-n", type=int, default=150)
     t.add_argument("--anchors", default="TomClv/hk-anchors")  # mesure seule (écart à la base), jamais entraîné
     t.add_argument("--seed", type=int, default=0)
+    t.add_argument("--init", default="")  # repo@révision d'un adapter à poursuivre
     t.add_argument("--lora-plus", type=float, default=0.0)  # > 0 : LoRA+, lr de lora_B = lr x ratio
     t.add_argument("--dora", type=int, default=0)  # 1 : DoRA (use_dora=True)
     t.add_argument("--null-eps", type=float, default=0.0)  # > 0 : contrainte d'espace nul (ns2 : 0.10)
