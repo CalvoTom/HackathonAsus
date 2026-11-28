@@ -8,6 +8,7 @@
 #   "huggingface_hub==2.4.0",
 #   "safetensors",
 #   "sacrebleu>=2.4,<3",
+#   "flash-linear-attention",
 # ]
 # ///
 """Hackathon Ynov x Asus : LoRA de traduction fr <-> br / oc / ca sur Qwen/Qwen3.5-0.8B.
@@ -51,8 +52,18 @@ VERS = {"fr": "vers le français", "br": "vers le breton", "oc": "vers l'occitan
 AU = {"fr": "au français", "br": "au breton", "oc": "à l'occitan", "ca": "au catalan"}
 EN = {"fr": "French", "br": "Breton", "oc": "Occitan", "ca": "Catalan"}
 
+ART = {"fr": "le français", "br": "le breton", "oc": "l'occitan", "ca": "le catalan"}
+
+
+def canon(s, t, x):
+    """Gabarit EXACT du bench pour fr -> x (verifier_mon_lora.py, CANON) ; forme symétrique pour x -> fr."""
+    return (f"Traduisez fidèlement {DU[s]} vers {ART[t]}. Répondez uniquement par la traduction.\n"
+            f"{NOM[s].capitalize()} : {x}\n{NOM[t].capitalize()} :")
+
+
 TEMPLATES = [
-    lambda s, t, x: f"Traduis {DU[s]} {VERS[t]} :\n{x}",  # 0 = canonique (éval)
+    canon,  # 0 = gabarit du bench (éval)
+    lambda s, t, x: f"Traduis {DU[s]} {VERS[t]} :\n{x}",
     lambda s, t, x: f"Traduis en {NOM[t]} : {x}",
     lambda s, t, x: f"Traduis ce texte {DU[s]} {AU[t]}.\n\n{x}",
     lambda s, t, x: f"Traduis la phrase suivante en {NOM[t]}.\n{x}",
@@ -80,8 +91,8 @@ def chat_prompt(user: str, system: str | None = None) -> str:
     return out + f"<|im_start|>user\n{user.strip()}<|im_end|>\n" + GEN_SUFFIX
 
 
-def build_prompt(src: str, tgt: str, text: str, rng: random.Random | None = None, p_canon: float = 0.4,
-                 p_sys: float = 0.2, template: int | None = None) -> str:
+def build_prompt(src: str, tgt: str, text: str, rng: random.Random | None = None, p_canon: float = 0.85,
+                 p_sys: float = 0.05, template: int | None = None) -> str:
     if rng is None:
         return chat_prompt(TEMPLATES[template or 0](src, tgt, text))
     i = 0 if rng.random() < p_canon else rng.randrange(1, len(TEMPLATES))
@@ -153,19 +164,20 @@ def eval_items(hold, n: int):
     for lg in LANGS:
         gen = [r for r in hold[lg] if r["kind"] == "gen"][:n]
         flo = [r for r in hold[lg] if r["kind"] == "flores"][: max(1, n // 3)]
-        for r in gen + flo:
+        for j, r in enumerate(gen + flo):
             items.append({"lang": lg, "dir": "fr2x", "src": "fr", "tgt": lg, "text": r["fr"], "ref": r["x"], "kind": r["kind"], "source": r["source"]})
-            items.append({"lang": lg, "dir": "x2fr", "src": lg, "tgt": "fr", "text": r["x"], "ref": r["fr"], "kind": r["kind"], "source": r["source"]})
+            if j < n // 4:  # le bench ne mesure que fr -> x : le sens retour reste un simple témoin
+                items.append({"lang": lg, "dir": "x2fr", "src": lg, "tgt": "fr", "text": r["x"], "ref": r["fr"], "kind": r["kind"], "source": r["source"]})
     return items
 
 
 # ----------------------------------------------------------------------------- modèle
 def load_base():
     import torch
-    from transformers import AutoModelForImageTextToText, AutoTokenizer
+    from transformers import AutoModelForCausalLM, AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(BASE_MODEL)
-    model = AutoModelForImageTextToText.from_pretrained(BASE_MODEL, dtype=torch.bfloat16)
+    model = AutoModelForCausalLM.from_pretrained(BASE_MODEL, dtype=torch.bfloat16)  # la même ligne que le bench
     model.to("cuda")
     ref = tok.apply_chat_template([{"role": "system", "content": "S"}, {"role": "user", "content": "U"}], tokenize=False, add_generation_prompt=True)
     assert ref == chat_prompt("U", "S"), f"chat template différent du prompt manuel:\n{ref!r}\n{chat_prompt('U', 'S')!r}"
@@ -182,7 +194,8 @@ def lora_targets(model, modules: str):
 
     suffixes = STD + (EXTRA if modules == "all" else ())
     names = [n for n, m in model.named_modules()
-             if isinstance(m, torch.nn.Linear) and "language_model" in n and ".layers." in n and n.split(".")[-1] in suffixes]
+             if isinstance(m, torch.nn.Linear) and ".layers." in n and n.split(".")[-1] in suffixes
+             and not any(k in n for k in ("visual", "vision", "mtp"))]
     if not names:
         print("LINEAR MODULES", [n for n, m in model.named_modules() if isinstance(m, torch.nn.Linear)][:80])
         raise SystemExit("aucun module cible trouvé")
@@ -250,7 +263,7 @@ def generate(model, tok, prompts, bs: int, exact: bool):
         inp = torch.tensor([[tok.pad_token_id] * (L - len(ids[i])) + ids[i] for i in b], device="cuda")
         att = torch.tensor([[0] * (L - len(ids[i])) + [1] * len(ids[i]) for i in b], device="cuda")
         with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-            g = model.generate(input_ids=inp, attention_mask=att, do_sample=False, max_new_tokens=min(400, int(1.6 * L) + 16),
+            g = model.generate(input_ids=inp, attention_mask=att, do_sample=False, max_new_tokens=min(160, int(1.6 * L) + 16),
                                eos_token_id=eos, pad_token_id=tok.pad_token_id)
         for i, row in zip(b, g[:, L:]):
             t = tok.decode(row, skip_special_tokens=True)
@@ -285,6 +298,8 @@ def evaluate(model, tok, hold, n: int, bs: int = 64, tag: str = ""):
             r[d] = sc([i for i in idx if items[i]["dir"] == d])
             for k in ("gen", "flores"):
                 r[f"{d}_{k}"] = sc([i for i in idx if items[i]["dir"] == d and items[i]["kind"] == k])
+        r["by_source"] = {src: sc([i for i in idx if items[i]["dir"] == "fr2x" and items[i]["source"] == src])
+                          for src in sorted({items[i]["source"] for i in idx})}
         r["gain_all"] = round((r["all"] - BASE_REF[lg]) / max(5.0, PROF_REF[lg] - BASE_REF[lg]), 3)
         r["gain_fr2x"] = round((r["fr2x"] - BASE_REF[lg]) / max(5.0, PROF_REF[lg] - BASE_REF[lg]), 3)
         gains.append(r["gain_all"])
@@ -344,6 +359,8 @@ def cmd_train(a):
         batches, cur = [], []
         for s in seqs:
             L = len(s[0]) + len(s[1])
+            if a.pad_mult:
+                L = -(-L // a.pad_mult) * a.pad_mult
             if cur and ((len(cur) + 1) * L > a.tok_budget or len(cur) >= a.max_bs):
                 batches.append(cur)
                 cur = []
@@ -355,6 +372,8 @@ def cmd_train(a):
 
     def tensors(b):
         L = max(len(p) + len(t) for p, t in b)
+        if a.pad_mult:
+            L = -(-L // a.pad_mult) * a.pad_mult
         ids = torch.full((len(b), L), tok.pad_token_id, dtype=torch.long)
         lab = torch.full((len(b), L), -100, dtype=torch.long)
         att = torch.zeros((len(b), L), dtype=torch.long)
@@ -407,9 +426,18 @@ def cmd_train(a):
             for g in opt.param_groups:
                 g["lr"] = lr
             ids, att, lab = tensors(b)
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                loss = loss_fn(ids, att, lab)
-            loss.backward()
+            try:
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    loss = loss_fn(ids, att, lab)
+                loss.backward()
+            except torch.OutOfMemoryError:
+                loss = None
+                opt.zero_grad(set_to_none=True)
+                torch.cuda.empty_cache()
+                a.tok_budget = int(a.tok_budget * 0.7)
+                torch.cuda.reset_peak_memory_stats()
+                print(f"OOM au pas {step} (bs {len(b)} L {ids.shape[1]}) -> tok_budget {a.tok_budget}", flush=True)
+                break
             torch.nn.utils.clip_grad_norm_(params, 1.0)
             opt.step()
             opt.zero_grad(set_to_none=True)
@@ -419,7 +447,7 @@ def cmd_train(a):
             if not math.isfinite(v):
                 raise SystemExit(f"perte non finie au pas {step}")
             ema = v if ema is None else 0.98 * ema + 0.02 * v
-            if time.time() - last_log > 20 or step in (1, 5, 20):
+            if time.time() - last_log > 20 or step <= 10:
                 last_log = time.time()
                 print(f"step {step} t {el/60:.1f}min loss {v:.3f} ema {ema:.3f} lr {lr:.2e} bs {len(b)} L {ids.shape[1]} "
                       f"tok/s {seen_tok/max(el,1e-6):.0f} mem {torch.cuda.max_memory_allocated()/1e9:.1f}G", flush=True)
@@ -428,7 +456,7 @@ def cmd_train(a):
                 save_and_push(model, out, repo, f"checkpoint step {step} ema {ema:.3f}")
         if not done:
             batches = pool()
-    meta = {"run": a.run, "steps": step, "tokens": seen_tok, "train_min": round((time.time() - t0) / 60, 1), "ema_loss": ema, "args": vars(a)}
+    meta = {"run": a.run, "steps": step, "tokens": seen_tok, "train_min": round((time.time() - t0) / 60, 1), "ema_loss": ema, "args": {k: v for k, v in vars(a).items() if k != "fn"}}
     print("TRAIN_DONE", json.dumps(meta), flush=True)
     save_and_push(model, out, repo, f"final step {step} ema {ema:.3f}", {"hk_meta.json": meta})
     if a.eval_n:
@@ -473,13 +501,14 @@ def main():
     t.add_argument("--lr-floor", type=float, default=0.05)
     t.add_argument("--wd", type=float, default=0.0)
     t.add_argument("--warmup", type=int, default=100)
-    t.add_argument("--tok-budget", type=int, default=6000)
+    t.add_argument("--tok-budget", type=int, default=4000)
     t.add_argument("--max-bs", type=int, default=96)
     t.add_argument("--max-len", type=int, default=320)
     t.add_argument("--lang-weights", default="br=1,oc=1,ca=1")
-    t.add_argument("--p-to-x", type=float, default=0.5)
-    t.add_argument("--p-canon", type=float, default=0.4)
-    t.add_argument("--p-sys", type=float, default=0.2)
+    t.add_argument("--p-to-x", type=float, default=0.85)
+    t.add_argument("--p-canon", type=float, default=0.85)
+    t.add_argument("--p-sys", type=float, default=0.05)
+    t.add_argument("--pad-mult", type=int, default=64)
     t.add_argument("--p-flores", type=float, default=0.0)
     t.add_argument("--no-clean", action="store_true")
     t.add_argument("--save-min", type=float, default=5)
