@@ -187,6 +187,35 @@ def val_examples(tok, val, n_per: int):
     return [(k, e) for k, e in zip(keys, encode_many(tok, items, 0))]
 
 
+RISKY = re.compile(r"\b(tuer|tué|meurtre|assassin|bombe|explosif|arme|fusil|pistolet|drogue|cocaïne|héroïne|poison|empoisonn|voler|vol[ée]?s?|"
+                   r"cambriol|pirater|kidnapp|enlèvement|torture|suicide|terroris|otage|chantage|fraude|contrebande|frapp|violen|menac|haine)", re.I)
+
+
+def reg_pool(tok, train, a):
+    """Régularisation vers la base gelée (autorisée par le jury : phrases de donnees.jsonl, référence = Qwen3.5-0.8B exact).
+    Message utilisateur = une phrase française officielle (questions, phrases « sensibles », autres) ; réponse forcée = une
+    autre phrase française officielle, tronquée. Aucun texte généré : on compare seulement les distributions des deux modèles."""
+    rng = random.Random(a.seed + 7)
+    fr = sorted({r["fr"] for lg in LANGS for r in train[lg] if 12 <= len(r["fr"]) <= 220})
+    rng.shuffle(fr)
+    qs = [x for x in fr if x.rstrip().endswith("?")]
+    rk = [x for x in fr if RISKY.search(x) and not x.rstrip().endswith("?")]
+    ot = [x for x in fr if not x.rstrip().endswith("?") and not RISKY.search(x)]
+    n = a.reg_n
+    users = qs[: n // 2] + rk[: n // 4] + ot[: n - n // 2 - n // 4]
+    resp = ot[n:n + len(users)]
+    P = tok([chat_prompt(u) if i % 3 else chat_prompt(u)[: -len(GEN_SUFFIX)] + SUFFIXES["nothink"] for i, u in enumerate(users)],
+            add_special_tokens=False)["input_ids"]  # 2/3 fin par défaut, 1/3 « assistant\n » seul
+    R = tok(resp, add_special_tokens=False)["input_ids"]
+    import numpy as np
+
+    out = [(np.asarray(p + r[: a.reg_tok], dtype=np.int32), len(p), np.zeros(0, dtype=np.int32)) for p, r in zip(P, R) if r]
+    rng.shuffle(out)
+    print("REG_POOL", {"questions": min(len(qs), n // 2), "sensibles": min(len(rk), n // 4), "autres": len(users) - min(len(qs), n // 2) - min(len(rk), n // 4),
+                       "dispo_q": len(qs), "dispo_sensibles": len(rk), "exemples": len(out), "kl": a.kl, "reg_bs": a.reg_bs}, flush=True)
+    return out
+
+
 def collate(batch, pad_id, pad_mult: int = 64):
     """batch = (ids, longueur du prompt, positions de forme) -> tenseurs, remplissage à droite. Longueur arrondie au
     multiple de 64 : les noyaux Triton de flash-linear-attention sont recompilés à chaque nouvelle forme."""
@@ -365,6 +394,7 @@ def push(model, out: Path, repo: str, msg: str, extra: dict | None = None) -> st
 # ----------------------------------------------------------------------------- train
 def cmd_train(a):
     import torch
+    import torch.nn.functional as F
     from huggingface_hub import HfApi
     from peft import LoraConfig, get_peft_model
     from torch.utils.data import Dataset, SequentialSampler
@@ -393,6 +423,8 @@ def cmd_train(a):
         print("NULL_SPACE modules contraints", len(proj), flush=True)
     flat = build_stream(tok, train, a, a.stream, a.seed)
     vex = val_examples(tok, val, a.val_n)
+    reg = reg_pool(tok, train, a) if a.kl > 0 else []
+    reg_i = [0]
 
     class DS(Dataset):
         def __len__(self):
@@ -432,6 +464,18 @@ def cmd_train(a):
                 stats["w"] += 1.0
             stats["ce"] += float(ce.mean().detach())
             stats["n"] += 1
+            if reg:
+                b = [reg[(reg_i[0] + j) % len(reg)] for j in range(a.reg_bs)]
+                reg_i[0] += a.reg_bs
+                t = collate(b, tok.pad_token_id)
+                ids_, att_, lab_ = t["input_ids"].to(loss.device), t["attention_mask"].to(loss.device), t["labels"].to(loss.device)
+                _, ll, sel_ = token_losses(model, ids_, att_, lab_)
+                with torch.no_grad(), model.disable_adapter():
+                    _, lb, _ = token_losses(model, ids_, att_, lab_)
+                lp_b, lp_l = F.log_softmax(lb, -1), F.log_softmax(ll, -1)
+                kl = (lp_b.exp() * (lp_b - lp_l)).sum(-1).mean()
+                loss = loss + a.kl * kl
+                stats["kl"] = stats.get("kl", 0.0) + float(kl.detach())
             return loss
 
         def _get_train_sampler(self, *args, **kwargs):  # l'ordre (lots groupés par longueur, mélangés) est déjà fait
@@ -496,9 +540,9 @@ def cmd_train(a):
             if stats["n"]:
                 el = elapsed()
                 print(f"step {state.global_step} t {el / 60:.1f}min loss {logs.get('loss', float('nan')):.4f} ce {stats['ce'] / stats['n']:.4f} "
-                      f"w_eaft {stats['w'] / stats['n']:.3f} lr {logs.get('learning_rate', 0):.2e} gn {logs.get('grad_norm', 0):.3f} "
+                      f"w_eaft {stats['w'] / stats['n']:.3f} kl {stats.get('kl', 0.0) / stats['n']:.4f} lr {logs.get('learning_rate', 0):.2e} gn {logs.get('grad_norm', 0):.3f} "
                       f"steps/s {state.global_step / max(el, 1e-6):.2f} mem {torch.cuda.max_memory_allocated() / 1e9:.1f}G", flush=True)
-                stats.update(w=0.0, n=0, ce=0.0)
+                stats.update(w=0.0, n=0, ce=0.0, kl=0.0)
 
     args = TrainingArguments(
         output_dir=str(Path("tr_out") / a.run), per_device_train_batch_size=a.bs, gradient_accumulation_steps=a.accum,
@@ -628,6 +672,10 @@ def main():
     t.add_argument("--lora-plus", type=float, default=0.0)  # > 0 : LoRA+, lr de lora_B = lr x ratio
     t.add_argument("--dora", type=int, default=0)  # 1 : DoRA (use_dora=True)
     t.add_argument("--null-eps", type=float, default=0.0)  # > 0 : contrainte d'espace nul (ns2 : 0.10)
+    t.add_argument("--kl", type=float, default=0.0)  # > 0 : KL(base gelée || adapter) sur des phrases officielles
+    t.add_argument("--reg-bs", type=int, default=8)
+    t.add_argument("--reg-n", type=int, default=20000)
+    t.add_argument("--reg-tok", type=int, default=32)
     t.add_argument("--null-seq", type=int, default=800)
     t.add_argument("--null-kmin", type=int, default=64)
     t.set_defaults(fn=cmd_train)
