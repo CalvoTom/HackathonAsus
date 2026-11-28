@@ -890,6 +890,35 @@ def cmd_probe(a):
     print("PROBE_JSON " + json.dumps({"adapter": a.adapter, **res}, ensure_ascii=False), flush=True)
 
 
+def cmd_tplsweep(a):
+    """Robustesse au prompt : chrF++ fr->x du même modèle sous chaque formulation (une seule tâche, un seul chargement)."""
+    from sacrebleu.metrics import CHRF
+
+    _, hold = load_data()
+    tok, model = load_base()
+    if a.adapter != "none":
+        from peft import PeftModel
+
+        model = PeftModel.from_pretrained(model, a.adapter, revision=a.revision or None)
+    model.eval()
+    items = [it for it in eval_items(hold, a.n, x2fr=False)]
+    chrf = CHRF(word_order=2)
+    variants = [(f"tpl{i}", i, None, "default") for i in range(len(TEMPLATES))]
+    variants += [("canon+sys_fr", 0, "Tu es un assistant utile.", "default"), ("canon+sys_trad", 0, "Tu es un traducteur professionnel.", "default"),
+                 ("canon+sys_en", 0, "You are a helpful assistant.", "default"), ("canon+nothink", 0, None, "nothink")]
+    out = {}
+    for name, ti, sy, sfx in variants:
+        GEN["suffix"] = SUFFIXES[sfx]
+        prompts = [chat_prompt(TEMPLATES[ti](it["src"], it["tgt"], it["text"]), sy) for it in items]
+        hyps = generate(model, tok, prompts, 64, False)
+        sc = {lg: round(chrf.corpus_score([h_ for h_, it in zip(hyps, items) if it["lang"] == lg], [[it["ref"] for it in items if it["lang"] == lg]]).score, 1) for lg in LANGS}
+        out[name] = sc
+        ex = TEMPLATES[ti]("fr", "ca", "X").replace("\n", "\\n")[:70]
+        print(f"TPL {name:16} br {sc['br']:5} oc {sc['oc']:5} ca {sc['ca']:5} | {ex}", flush=True)
+    GEN["suffix"] = GEN_SUFFIX
+    print("TPL_JSON " + json.dumps({"adapter": a.adapter, "res": out}, ensure_ascii=False), flush=True)
+
+
 def cmd_eval(a):
     import torch
     from huggingface_hub import HfApi
@@ -1212,6 +1241,11 @@ def main():
     pb.add_argument("--revision", default="")
     pb.add_argument("--n", type=int, default=200)
     pb.set_defaults(fn=cmd_probe)
+    ts = sub.add_parser("tplsweep")
+    ts.add_argument("--adapter", default="none")
+    ts.add_argument("--revision", default="")
+    ts.add_argument("--n", type=int, default=40)
+    ts.set_defaults(fn=cmd_tplsweep)
     g = sub.add_parser("anchors")
     g.add_argument("--scale", type=float, default=1.0)
     g.add_argument("--max-new", type=int, default=96)
