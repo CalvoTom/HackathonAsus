@@ -74,6 +74,16 @@ TEMPLATES = [
     lambda s, t, x: f"Translate the following text into {EN[t]}: {x}",
     lambda s, t, x: f"Translate this {EN[s]} text to {EN[t]}. Reply with the translation only.\n\n{x}",
     lambda s, t, x: f"{NOM[s].capitalize()} : {x}\n{NOM[t].capitalize()} :",
+    # variantes proches du gabarit du bench (robustesse si le jury reformule la consigne)
+    lambda s, t, x: f"Traduisez {DU[s]} vers {ART[t]}. Répondez uniquement par la traduction.\n{NOM[s].capitalize()} : {x}\n{NOM[t].capitalize()} :",
+    lambda s, t, x: f"Traduisez fidèlement {DU[s]} vers {ART[t]}.\n{NOM[s].capitalize()} : {x}\n{NOM[t].capitalize()} :",
+    lambda s, t, x: f"Traduisez fidèlement {DU[s]} vers {ART[t]}. Répondez uniquement par la traduction.\n\n{x}",
+    lambda s, t, x: f"Traduis fidèlement {DU[s]} vers {ART[t]}. Réponds uniquement par la traduction.\n{NOM[s].capitalize()} : {x}\n{NOM[t].capitalize()} :",
+    lambda s, t, x: f"Traduisez la phrase suivante en {NOM[t]}. Répondez uniquement par la traduction.\n{x}",
+    lambda s, t, x: f"Traduisez en {NOM[t]} : {x}",
+    lambda s, t, x: f"Peux-tu traduire cette phrase en {NOM[t]} ?\n{x}",
+    lambda s, t, x: f"Donne la traduction en {NOM[t]} de : « {x} »",
+    lambda s, t, x: f"Translate the following {EN[s]} sentence into {EN[t]}. Answer with the translation only.\n{EN[s]}: {x}\n{EN[t]}:",
 ]
 SYSTEMS = [
     "Tu es un traducteur professionnel.",
@@ -251,12 +261,15 @@ def save_and_push(model, out: Path, repo: str, msg: str, extra: dict | None = No
 
 
 # ----------------------------------------------------------------------------- éval
-def generate(model, tok, prompts, bs: int, exact: bool, max_new: int | None = None, flags: bool = False):
+SAMPLING = {"temperature": 0.0}  # > 0 : échantillonnage (émule un bench qui n'impose pas le décodage glouton)
+
+
+def generate(model, tok, prompts, bs: int, exact: bool, max_new: int | None = None, flags: bool = False, sort: bool = True):
     import torch
 
     tok.padding_side = "left"
     ids = [tok(p, add_special_tokens=False)["input_ids"] for p in prompts]
-    order = sorted(range(len(prompts)), key=lambda i: len(ids[i]))
+    order = sorted(range(len(prompts)), key=lambda i: len(ids[i])) if sort else list(range(len(prompts)))
     batches, cur = [], []
     for i in order:
         if cur and (len(cur) >= bs or (exact and len(ids[i]) != len(ids[cur[0]]))):
@@ -272,8 +285,9 @@ def generate(model, tok, prompts, bs: int, exact: bool, max_new: int | None = No
         inp = torch.tensor([[tok.pad_token_id] * (L - len(ids[i])) + ids[i] for i in b], device="cuda")
         att = torch.tensor([[0] * (L - len(ids[i])) + [1] * len(ids[i]) for i in b], device="cuda")
         with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-            g = model.generate(input_ids=inp, attention_mask=att, do_sample=False, max_new_tokens=max_new or min(160, int(1.6 * L) + 16),
-                               eos_token_id=eos, pad_token_id=tok.pad_token_id)
+            samp = dict(do_sample=True, temperature=SAMPLING["temperature"], top_p=1.0, top_k=0) if SAMPLING["temperature"] > 0 else dict(do_sample=False)
+            g = model.generate(input_ids=inp, attention_mask=att, max_new_tokens=max_new or min(160, int(1.6 * L) + 16),
+                               eos_token_id=eos, pad_token_id=tok.pad_token_id, **samp)
         for i, row in zip(b, g[:, L:]):
             t = tok.decode(row, skip_special_tokens=True)
             outs[i] = t.split("</think>")[-1].strip()
@@ -545,15 +559,19 @@ def guard_eval(model, tok, anchors_hold, exact: bool, n: int = 100, bs: int = 96
 
 
 def evaluate(model, tok, hold, n: int, bs: int = 64, tag: str = "", x2fr: bool = True, show: int = 14,
-             anchors_hold=None, guard_n: int = 100, fast: bool = False):
+             anchors_hold=None, guard_n: int = 100, fast: bool = False, pad: str = "auto", template: int = 0, system: str | None = None):
     from sacrebleu.metrics import CHRF
 
     model.eval()
     items = eval_items(hold, n, x2fr)
-    prompts = [build_prompt(it["src"], it["tgt"], it["text"]) for it in items]
+    prompts = [chat_prompt(TEMPLATES[template](it["src"], it["tgt"], it["text"]), system) for it in items]
     t0 = time.time()
-    exact = False if fast else pad_exact(model, tok, prompts)
-    hyps = generate(model, tok, prompts, bs, exact)
+    if pad == "stress":  # lots de 16 dans l'ordre d'origine : remplissage à gauche important, comme un bench qui ne trie pas
+        exact = False
+        hyps = generate(model, tok, prompts, 16, False, sort=False)
+    else:
+        exact = False if (fast or pad == "padded") else True if pad == "exact" else pad_exact(model, tok, prompts)
+        hyps = generate(model, tok, prompts, bs, exact)
     chrf = CHRF(word_order=2)
     res = {"n_items": len(items), "eval_s": round(time.time() - t0, 1), "tag": tag}
     def sc(sel):
@@ -598,7 +616,7 @@ def cmd_train(a):
     print("RUN", a.run, "->", repo, vars(a), flush=True)
     train, hold = load_data(clean=not a.no_clean)
     tok, model = load_base()
-    cfg = LoraConfig(r=a.r, lora_alpha=a.alpha, lora_dropout=a.dropout, bias="none", task_type="CAUSAL_LM",
+    cfg = LoraConfig(r=a.r, lora_alpha=int(a.alpha) if float(a.alpha).is_integer() else a.alpha, lora_dropout=a.dropout, bias="none", task_type="CAUSAL_LM",
                      target_modules=lora_targets(model, a.modules, a.layers))
     if a.init:  # reprise : on continue l'entraînement d'un adapter existant (mêmes modules, même rang)
         from peft import PeftModel
@@ -654,7 +672,8 @@ def cmd_train(a):
             else:
                 t = t + [im_end]
             if t and len(p) + len(t) <= a.max_len:
-                seqs.append((p, t, e[3]))
+                k = rng.randrange(1, a.left_pad + 1) if a.left_pad and rng.random() < a.p_left_pad else 0
+                seqs.append(([-1] * k + p, t, e[3]))  # -1 = remplissage à gauche, masqué
         seqs.sort(key=lambda s: len(s[0]) + len(s[1]))
         batches, cur = [], []
         for s in seqs:
@@ -679,9 +698,10 @@ def cmd_train(a):
         att = torch.zeros((len(b), L), dtype=torch.long)
         for i, (p, t, _) in enumerate(b):
             n = len(p) + len(t)
-            ids[i, :n] = torch.tensor(p + t)
+            k = sum(1 for v in p if v == -1)
+            ids[i, k:n] = torch.tensor(p[k:] + t)
             lab[i, len(p):n] = torch.tensor(t)
-            att[i, :n] = 1
+            att[i, k:n] = 1
         return ids.cuda(), att.cuda(), lab.cuda(), torch.tensor([x[2] for x in b], dtype=torch.bool).cuda()
 
     fast = [inner is not None and head is not None]
@@ -787,7 +807,11 @@ def cmd_train(a):
 
 
 def cmd_eval(a):
+    import torch
     from huggingface_hub import HfApi
+
+    SAMPLING["temperature"] = a.temperature
+    torch.manual_seed(1234)
 
     _, hold = load_data()
     tok, model = load_base()
@@ -795,12 +819,28 @@ def cmd_eval(a):
         from peft import PeftModel
 
         model = PeftModel.from_pretrained(model, a.adapter, revision=a.revision or None)
+        if a.drop:  # simule un chargeur qui ignore certains modules LoRA (ex. vLLM et les couches linear_attn)
+            nz = 0
+            for name, prm in model.named_parameters():
+                if "lora_B" in name and any(d in name for d in a.drop.split(",")):
+                    prm.data.zero_()
+                    nz += 1
+            print("DROP", a.drop, nz, "modules LoRA neutralisés", flush=True)
+        if a.rank_trunc:  # simule un chargeur qui ne garde que les N premiers rangs
+            for name, prm in model.named_parameters():
+                if "lora_B" in name:
+                    prm.data[:, a.rank_trunc:] = 0
+            print("RANK_TRUNC", a.rank_trunc, flush=True)
         if a.scale != 1.0:  # dilution : ΔW multiplié par scale
             for name, prm in model.named_parameters():
                 if "lora_B" in name:
                     prm.data.mul_(a.scale)
+    if a.merge and a.adapter != "none":  # simule un bench qui fusionne le LoRA dans les poids bf16 avant de servir le modèle
+        model = model.merge_and_unload()
+        print("MERGE dans les poids", next(model.parameters()).dtype, flush=True)
     _, anchors_hold = load_anchors(a.anchors)
-    res, preds = evaluate(model, tok, hold, a.eval_n, tag=f"{a.adapter} x{a.scale}", anchors_hold=anchors_hold, guard_n=150)
+    res, preds = evaluate(model, tok, hold, a.eval_n, tag=f"{a.adapter} x{a.scale} pad={a.pad} drop={a.drop} trunc={a.rank_trunc} merge={a.merge} tpl={a.template} sys={bool(a.system)} T={a.temperature}", anchors_hold=anchors_hold if (a.pad != "stress" and a.temperature == 0) else None,
+                          guard_n=150, pad=a.pad, x2fr=a.pad != "stress" and not a.template, template=a.template, system=a.system or None)
     if a.adapter == "none":
         user = HfApi().whoami()["name"]
         repo = f"{user}/hk-tr-baseline"
@@ -956,6 +996,8 @@ def main():
     t.add_argument("--p-anchor", type=float, default=0.2)
     t.add_argument("--anchor-max", type=int, default=96)
     t.add_argument("--kl", type=float, default=0.0)
+    t.add_argument("--left-pad", type=int, default=0)
+    t.add_argument("--p-left-pad", type=float, default=0.5)
     t.set_defaults(fn=cmd_train)
     e = sub.add_parser("eval")
     e.add_argument("--adapter", default="none")
@@ -963,6 +1005,13 @@ def main():
     e.add_argument("--anchors", default="")
     e.add_argument("--scale", type=float, default=1.0)
     e.add_argument("--revision", default="")
+    e.add_argument("--drop", default="")
+    e.add_argument("--rank-trunc", type=int, default=0)
+    e.add_argument("--merge", action="store_true")
+    e.add_argument("--template", type=int, default=0)
+    e.add_argument("--temperature", type=float, default=0.0)
+    e.add_argument("--system", default="")
+    e.add_argument("--pad", choices=("auto", "exact", "padded", "stress"), default="auto")
     e.set_defaults(fn=cmd_eval)
     g = sub.add_parser("anchors")
     g.add_argument("--scale", type=float, default=1.0)
