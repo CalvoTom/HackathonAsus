@@ -65,13 +65,17 @@ def make_prompt(s, t, x, tpl, ending):
 
 
 # ----------------------------------------------------------------------------- données
-def split_data(val_frac: float, min_chars: int, max_chars: int):
+LATEX = re.compile(r"\\displaystyle|\\frac|\\mathrm|\{\\")  # formules brutes de Wikipédia (cx_oc, cx_ca)
+
+
+def split_data(val_frac: float, min_chars: int, max_chars: int, drop_latex: bool = False):
     """Holdout de tr.py (jamais entraîné, sert au chrF++ comparable aux runs précédents) + split stratifié par
     (langue, domaine) pour la perte de validation. Nettoyage : règles de tr.keep + bornes de longueur."""
     train, hold = tr.load_data(clean=True)
     stats = {"avant": {lg: len(v) for lg, v in train.items()}}
     for lg in LANGS:
-        train[lg] = [r for r in train[lg] if min_chars <= len(r["fr"]) <= max_chars and min_chars <= len(r["x"]) <= max_chars]
+        train[lg] = [r for r in train[lg] if min_chars <= len(r["fr"]) <= max_chars and min_chars <= len(r["x"]) <= max_chars
+                     and not (drop_latex and LATEX.search(r["fr"] + r["x"]))]
     stats["bornes"] = {lg: len(v) for lg, v in train.items()}
     val = {lg: [] for lg in LANGS}
     for lg in LANGS:
@@ -117,10 +121,26 @@ def build_stream(tok, train, a, n_examples: int, seed: int):
     """Mélange multi-tâches : langue tirée selon n^T, puis exemple suivant de cette langue, sans remise.
     p_to_x = 0.5 : chaque paire est dupliquée dans les deux sens (fr -> x et x -> fr) ; sinon sens tiré au hasard."""
     rng = random.Random(seed)
-    pools = {}
+    sw = {k: float(v) for k, v in (kv.split("=") for kv in a.src_weights.split(",") if kv)}
+    lw = {k: float(v) for k, v in (kv.split("=") for kv in a.lang_weights.split(",") if kv)}
+
+    def reps(r):  # poids de la source (0 = retirée, 0.5 = une paire sur deux, 2 = doublée) puis Flores x flores_mult
+        wgt = sw.get(r["source"], 1.0) * (a.flores_mult if r["domain"] == "flores" else 1.0)
+        k = int(wgt)
+        return k + (1 if int(h("rep", r["fr"], r["x"])[:8], 16) / 16 ** 8 < wgt - k else 0)
+
+    pools, kept = {}, defaultdict(lambda: [0, 0])
     for lg in LANGS:
-        pools[lg] = [(r, d) for r in train[lg] for d in ("fr2x", "x2fr")] if a.p_to_x == 0.5 else [(r, None) for r in train[lg]]
-    w = [len(train[lg]) ** a.lang_temp for lg in LANGS]
+        rows = []
+        for r in train[lg]:
+            n = reps(r)
+            kept[r["source"]][0] += 1
+            kept[r["source"]][1] += n
+            rows += [r] * n
+        pools[lg] = [(r, d) for r in rows for d in ("fr2x", "x2fr")] if a.p_to_x == 0.5 else [(r, None) for r in rows]
+    if sw or a.flores_mult != 1:
+        print("SOURCES (paires -> tirages par passe)", {s: v for s, v in sorted(kept.items()) if v[0] != v[1]}, flush=True)
+    w = [len(train[lg]) ** a.lang_temp * lw.get(lg, 1.0) for lg in LANGS]
     share = {lg: round(v / sum(w), 3) for lg, v in zip(LANGS, w)}
     order = {lg: [] for lg in LANGS}
     epochs = {lg: 0 for lg in LANGS}
@@ -353,7 +373,7 @@ def cmd_train(a):
     torch.backends.cuda.matmul.allow_tf32 = True
     repo = f"{HfApi().whoami()['name']}/hk-tr-{a.run}"
     print("RUN", a.run, "->", repo, json.dumps({k: v for k, v in vars(a).items() if k != "fn"}), flush=True)
-    train, val, hold = split_data(a.val_frac, a.min_chars, a.max_chars)
+    train, val, hold = split_data(a.val_frac, a.min_chars, a.max_chars, bool(a.drop_latex))
     tok, model = tr.load_base()
     cfg = LoraConfig(r=a.r, lora_alpha=a.alpha, lora_dropout=a.dropout, bias="none", task_type="CAUSAL_LM",
                      target_modules=tr.lora_targets(model, a.modules, a.layers), use_dora=bool(a.dora))
@@ -536,8 +556,14 @@ def cmd_bench(a):
             res = bench_one(base, tok, hold, a.eval_n, a.anchors, "base")
         else:
             m = PeftModel.from_pretrained(base, repo, revision=rev or None)
-            res = bench_one(m, tok, hold, a.eval_n, a.anchors, spec)
+            orig = {n: p_.data.clone() for n, p_ in m.named_parameters() if "lora_B" in n}
+            for sc in [float(v) for v in a.scales.split(",")]:  # dosage après entraînement : ΔW x sc (alpha inchangé)
+                for n, p_ in m.named_parameters():
+                    if n in orig:
+                        p_.data.copy_(orig[n] * sc)
+                out.append(bench_one(m, tok, hold, a.eval_n, a.anchors, f"{spec} x{sc}"))
             base = m.unload()
+            continue
         out.append(res)
     print("BENCH_ALL " + json.dumps(out, ensure_ascii=False), flush=True)
     print("JOB_OK", flush=True)
@@ -568,6 +594,10 @@ def main():
     t.add_argument("--p-default", type=float, default=0.4)
     t.add_argument("--p-nothink", type=float, default=0.4)
     t.add_argument("--lang-temp", type=float, default=0.5)
+    t.add_argument("--lang-weights", default="")  # ex. "br=1.5,oc=1,ca=2" : multiplie n^T (valeur d'un point de chrF au score)
+    t.add_argument("--src-weights", default="")  # ex. "aina=0.5,cx_ca=0.5,cx_br=0"
+    t.add_argument("--flores-mult", type=float, default=1.0)  # Flores officiel (ca, oc) répété k fois
+    t.add_argument("--drop-latex", type=int, default=0)  # 1 : retire les paires avec formules LaTeX brutes
     t.add_argument("--val-frac", type=float, default=0.05)
     t.add_argument("--val-n", type=int, default=150)
     t.add_argument("--min-chars", type=int, default=3)
@@ -591,6 +621,7 @@ def main():
     b.add_argument("--adapters", required=True)
     b.add_argument("--eval-n", type=int, default=150)
     b.add_argument("--anchors", default="TomClv/hk-anchors")
+    b.add_argument("--scales", default="1.0")  # ex. "1.0,0.85,0.7"
     b.set_defaults(fn=cmd_bench)
     a = p.parse_args()
     a.fn(a)
