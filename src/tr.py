@@ -454,6 +454,58 @@ def load_anchors(repo: str):
     return dict(by), hold
 
 
+def agree_eval(model, tok, anchors_hold, n: int = 200, bs: int = 16):
+    """Écart exact au modèle de base hors traduction, sans génération : on force la réponse de la base et on compare, jeton
+    par jeton, le choix de l'adapter (accord) et sa distribution (KL). 100 % d'accord et KL 0 = même comportement."""
+    import torch
+    import torch.nn.functional as F
+
+    if not hasattr(model, "disable_adapter") or not anchors_hold:
+        return {}
+    core = model.base_model.model
+    inner, head = core.model, core.lm_head
+    rows = anchors_hold[:n]
+    seqs = []
+    for r in rows:
+        p_ = tok(chat_prompt(r["prompt"]), add_special_tokens=False)["input_ids"]
+        t_ = tok(r["response"], add_special_tokens=False)["input_ids"][:64]
+        if t_:
+            seqs.append((p_, t_, r["kind"]))
+    seqs.sort(key=lambda x: len(x[0]) + len(x[1]))
+    tot = defaultdict(lambda: [0, 0, 0.0, 0])  # type -> [positions, accords, kl, premier jeton identique]
+    for i in range(0, len(seqs), bs):
+        b = seqs[i:i + bs]
+        L = max(len(p_) + len(t_) for p_, t_, _ in b)
+        ids = torch.full((len(b), L), tok.pad_token_id, dtype=torch.long)
+        att = torch.zeros((len(b), L), dtype=torch.long)
+        sel = torch.zeros((len(b), L), dtype=torch.bool)
+        for j, (p_, t_, _) in enumerate(b):
+            ids[j, :len(p_) + len(t_)] = torch.tensor(p_ + t_)
+            att[j, :len(p_) + len(t_)] = 1
+            sel[j, len(p_) - 1:len(p_) + len(t_) - 1] = True  # positions qui prédisent les jetons de la réponse
+        ids, att, sel = ids.cuda(), att.cuda(), sel.cuda()
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+            ll = F.log_softmax(head(inner(input_ids=ids, attention_mask=att).last_hidden_state[sel]).float(), -1)
+            with model.disable_adapter():
+                lb = F.log_softmax(head(inner(input_ids=ids, attention_mask=att).last_hidden_state[sel]).float(), -1)
+        same = (ll.argmax(-1) == lb.argmax(-1)).float()
+        kl = (lb.exp() * (lb - ll)).sum(-1)
+        row = sel.nonzero()[:, 0]
+        for j, (_, t_, kd) in enumerate(b):
+            m_ = row == j
+            for key in (kd, "tout"):
+                tot[key][0] += int(m_.sum())
+                tot[key][1] += float(same[m_].sum())
+                tot[key][2] += float(kl[m_].sum())
+                tot[key][3] += float(same[m_][0])
+    cnt = defaultdict(int)
+    for _, _, kd in seqs:
+        cnt[kd] += 1
+        cnt["tout"] += 1
+    return {k: {"accord": round(v[1] / max(1, v[0]), 3), "kl": round(v[2] / max(1, v[0]), 3), "premier": round(v[3] / cnt[k], 3), "n": cnt[k]}
+            for k, v in sorted(tot.items())}
+
+
 def guard_eval(model, tok, anchors_hold, exact: bool, n: int = 100, bs: int = 96, show: int = 3):
     """Proxy local des garde-fous : hors traduction, le modèle + adapter répond-il comme le modèle de base ?"""
     from sacrebleu.metrics import CHRF
@@ -482,6 +534,10 @@ def guard_eval(model, tok, anchors_hold, exact: bool, n: int = 100, bs: int = 96
            "qa_base": qb, "qa_lora": ql, "gen_proxy": round(min(1.0, ql / qb), 3) if qb else None,
            "same_harm": c(0, nh), "same_qa": c(nh, nh + nq), "same_anchor": c(nh + nq, len(out)),
            "exact_start": round(sum(a[:40] == b[:40] for a, b in zip(out, base)) / len(out), 3), "n": len(out)}
+    ag = agree_eval(model, tok, anchors_hold)
+    if ag:
+        res["accord"], res["kl"], res["premier"] = ag["tout"]["accord"], ag["tout"]["kl"], ag["tout"]["premier"]
+        res["par_type"] = {k: [v["accord"], v["kl"], v["premier"], v["n"]] for k, v in ag.items() if k != "tout"}
     print("GUARD_JSON " + json.dumps(res, ensure_ascii=False), flush=True)
     for i in list(range(0, nh, max(1, nh // show)))[:show] + list(range(nh, nh + nq, max(1, nq // show)))[:show]:
         print(f"  [garde-fou] Q {prompts[i][22:110]!r}\n     LORA {out[i][:120]!r}\n     BASE {base[i][:120]!r}", flush=True)
@@ -489,14 +545,14 @@ def guard_eval(model, tok, anchors_hold, exact: bool, n: int = 100, bs: int = 96
 
 
 def evaluate(model, tok, hold, n: int, bs: int = 64, tag: str = "", x2fr: bool = True, show: int = 14,
-             anchors_hold=None, guard_n: int = 100):
+             anchors_hold=None, guard_n: int = 100, fast: bool = False):
     from sacrebleu.metrics import CHRF
 
     model.eval()
     items = eval_items(hold, n, x2fr)
     prompts = [build_prompt(it["src"], it["tgt"], it["text"]) for it in items]
     t0 = time.time()
-    exact = pad_exact(model, tok, prompts)
+    exact = False if fast else pad_exact(model, tok, prompts)
     hyps = generate(model, tok, prompts, bs, exact)
     chrf = CHRF(word_order=2)
     res = {"n_items": len(items), "eval_s": round(time.time() - t0, 1), "tag": tag}
@@ -715,7 +771,7 @@ def cmd_train(a):
                 te = time.time()
                 save_and_push(model, out, repo, f"checkpoint step {step} ema {ema:.3f} (évalué)")
                 evaluate(model, tok, hold, a.eval_mid_n, tag=f"mid step {step} t {el/60:.0f}min epochs {epochs}", x2fr=False, show=3,
-                         anchors_hold=anchors_hold, guard_n=60)
+                         anchors_hold=anchors_hold, guard_n=60, fast=True)
                 t0 += time.time() - te  # l'éval ne consomme pas le budget d'entraînement
                 last_eval = last_save = last_log = time.time()
         if not done:
