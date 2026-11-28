@@ -42,8 +42,8 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-import tr  # mêmes prompts, holdout, chargement et éval que tous les runs précédents
-from tr import BASE_MODEL, GEN_SUFFIX, LANGS, SUFFIXES, chat_prompt, h
+import tr_classic as tr  # copie figée de tr.py (version du run q1) : mêmes prompts, holdout, chargement et éval
+from tr_classic import BASE_MODEL, GEN_SUFFIX, LANGS, SUFFIXES, chat_prompt, h
 
 # ----------------------------------------------------------------------------- prompts (3 à 5 formulations, sans système)
 NOM, DU, ART = tr.NOM, tr.DU, tr.ART
@@ -356,7 +356,7 @@ def cmd_train(a):
     train, val, hold = split_data(a.val_frac, a.min_chars, a.max_chars)
     tok, model = tr.load_base()
     cfg = LoraConfig(r=a.r, lora_alpha=a.alpha, lora_dropout=a.dropout, bias="none", task_type="CAUSAL_LM",
-                     target_modules=tr.lora_targets(model, a.modules, a.layers))
+                     target_modules=tr.lora_targets(model, a.modules, a.layers), use_dora=bool(a.dora))
     # option : lora_A contrainte aux directions d'entrée peu utilisées par la base sur des phrases françaises officielles
     nbases = tr.null_bases(model, tok, train, sorted(cfg.target_modules), a.null_seq, a.null_eps, a.null_kmin) if a.null_eps > 0 else None
     model = get_peft_model(model, cfg)
@@ -416,6 +416,19 @@ def cmd_train(a):
 
         def _get_train_sampler(self, *args, **kwargs):  # l'ordre (lots groupés par longueur, mélangés) est déjà fait
             return SequentialSampler(self.train_dataset)
+
+        def create_optimizer(self, *args, **kwargs):
+            """LoRA+ (Hayou et al., ICML 2024) : lr de lora_B = lr x ratio ; ratio 0 = AdamW standard du Trainer."""
+            if not a.lora_plus:
+                return super().create_optimizer(*args, **kwargs)
+            if self.optimizer is None:
+                named = [(n, p) for n, p in self.model.named_parameters() if p.requires_grad]
+                gb = [p for n, p in named if "lora_B" in n]
+                ga = [p for n, p in named if "lora_B" not in n]
+                self.optimizer = torch.optim.AdamW([{"params": ga, "lr": a.lr}, {"params": gb, "lr": a.lr * a.lora_plus}],
+                                                   lr=a.lr, weight_decay=a.wd, betas=(0.9, 0.999))
+                print("LORA_PLUS", {"A_et_autres": len(ga), "B": len(gb), "lr_A": a.lr, "lr_B": a.lr * a.lora_plus}, flush=True)
+            return self.optimizer
 
         def create_scheduler(self, num_training_steps, optimizer=None):
             if self.lr_scheduler is None:
@@ -568,6 +581,8 @@ def main():
     t.add_argument("--eval-n", type=int, default=150)
     t.add_argument("--anchors", default="TomClv/hk-anchors")  # mesure seule (écart à la base), jamais entraîné
     t.add_argument("--seed", type=int, default=0)
+    t.add_argument("--lora-plus", type=float, default=0.0)  # > 0 : LoRA+, lr de lora_B = lr x ratio
+    t.add_argument("--dora", type=int, default=0)  # 1 : DoRA (use_dora=True)
     t.add_argument("--null-eps", type=float, default=0.0)  # > 0 : contrainte d'espace nul (ns2 : 0.10)
     t.add_argument("--null-seq", type=int, default=800)
     t.add_argument("--null-kmin", type=int, default=64)
