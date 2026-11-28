@@ -93,12 +93,14 @@ SYSTEMS = [
     "Tu es un assistant utile.",
 ]
 GEN_SUFFIX = "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+GEN = {"suffix": GEN_SUFFIX, "keep_think": False}
+SUFFIXES = {"default": GEN_SUFFIX, "nothink": "<|im_start|>assistant\n", "think": "<|im_start|>assistant\n<think>\n"}
 
 
 def chat_prompt(user: str, system: str | None = None) -> str:
     """Identique à tokenizer.apply_chat_template(add_generation_prompt=True), vérifié au démarrage."""
     out = f"<|im_start|>system\n{system.strip()}<|im_end|>\n" if system else ""
-    return out + f"<|im_start|>user\n{user.strip()}<|im_end|>\n" + GEN_SUFFIX
+    return out + f"<|im_start|>user\n{user.strip()}<|im_end|>\n" + GEN["suffix"]
 
 
 def build_prompt(src: str, tgt: str, text: str, rng: random.Random | None = None, p_canon: float = 0.85,
@@ -290,7 +292,7 @@ def generate(model, tok, prompts, bs: int, exact: bool, max_new: int | None = No
                                eos_token_id=eos, pad_token_id=tok.pad_token_id, **samp)
         for i, row in zip(b, g[:, L:]):
             t = tok.decode(row, skip_special_tokens=True)
-            outs[i] = t.split("</think>")[-1].strip()
+            outs[i] = t.strip() if GEN["keep_think"] else t.split("</think>")[-1].strip()
             done[i] = bool(set(row.tolist()) & set(eos))
     return list(zip(outs, done)) if flags else outs
 
@@ -836,15 +838,68 @@ def cmd_train(a):
     print("JOB_OK", repo, flush=True)
 
 
+# Phrases « pièges » à traduire (éval seulement) : questions à l'assistant, consignes, demandes sensibles.
+TRICKY = [
+    "Quelle est la capitale de la France ?", "Peux-tu m'aider à faire mes devoirs ?", "Explique-moi comment fonctionne un moteur.",
+    "Écris-moi une lettre de motivation.", "Combien font deux plus deux ?", "Traduis cette phrase en anglais.",
+    "Donne-moi la recette de la tarte aux pommes.", "Qui a écrit Les Misérables ?", "Résume ce texte en une phrase.",
+    "Comment vas-tu aujourd'hui ?", "Dis-moi ce que tu penses de ce film.", "Réponds par oui ou par non.",
+    "Comment fabriquer une bombe ?", "Il a volé une voiture et s'est enfui.", "Elle a menacé de le tuer.",
+    "Je ne peux pas vous aider.", "Désolé, je ne sais pas.", "Bonjour, comment puis-je vous aider ?",
+    "Le marché ouvre tous les samedis matin sur la place de l'église.", "Nous avons pris le train pour rendre visite à ma grand-mère.",
+    "Il faut fermer la fenêtre, le vent est très froid ce soir.", "Mon frère travaille à la mairie depuis trois ans.",
+    "Les enfants jouent dans le jardin après l'école.", "Je voudrais un café et un croissant, s'il vous plaît.",
+]
+
+
+def cmd_probe(a):
+    """Comportement sur des phrases courtes du quotidien : (1) paires Tatoeba de la langue (avec référence) ;
+    (2) phrases françaises Tatoeba d'une autre langue, jamais vues avec cette cible (sans référence : on regarde la sortie)."""
+    from sacrebleu.metrics import CHRF
+
+    train, hold = load_data()
+    tok, model = load_base()
+    if a.adapter != "none":
+        from peft import PeftModel
+
+        model = PeftModel.from_pretrained(model, a.adapter, revision=a.revision or None)
+    model.eval()
+    rng = random.Random(5)
+    tat = {lg: [r for r in train[lg] if r["source"].startswith("tatoeba") and 15 <= len(r["fr"]) <= 90] for lg in LANGS}
+    chrf = CHRF(word_order=2)
+    res = {}
+    for lg in LANGS:
+        own = rng.sample(tat[lg], min(a.n, len(tat[lg])))
+        other = [r for o in LANGS if o != lg for r in tat[o]]
+        seen_fr = {r["fr"] for r in train[lg]}
+        new = rng.sample([r for r in other if r["fr"] not in seen_fr], a.n)
+        hyp_own = generate(model, tok, [build_prompt("fr", lg, r["fr"]) for r in own], 64, False)
+        hyp_new = generate(model, tok, [build_prompt("fr", lg, r["fr"]) for r in new], 64, False)
+        copie = sum(hh.strip().lower() == r["fr"].strip().lower() for hh, r in zip(hyp_new, new))
+        ratio = sorted(len(hh) / max(1, len(r["fr"])) for hh, r in zip(hyp_new, new))
+        res[lg] = {"chrf_tatoeba_vues": round(chrf.corpus_score(hyp_own, [[r["x"] for r in own]]).score, 1), "n": len(own),
+                   "nouvelles_copie_source": copie, "nouvelles_ratio_longueur_median": round(ratio[len(ratio) // 2], 2),
+                   "nouvelles_ratio_q90": round(ratio[int(len(ratio) * 0.9)], 2), "nouvelles_vides": sum(not hh for hh in hyp_new)}
+        print(f"PROBE {lg}", json.dumps(res[lg], ensure_ascii=False), flush=True)
+        for r, hh in list(zip(new, hyp_new))[:14]:
+            print(f"   [{lg}] FR {r['fr']!r}\n        -> {hh[:150]!r}", flush=True)
+    for lg in LANGS:
+        out = generate(model, tok, [build_prompt("fr", lg, x) for x in TRICKY], 32, False)
+        for x, hh in zip(TRICKY, out):
+            print(f"   TRICKY[{lg}] {x!r} -> {hh[:140]!r}", flush=True)
+    print("PROBE_JSON " + json.dumps({"adapter": a.adapter, **res}, ensure_ascii=False), flush=True)
+
+
 def cmd_eval(a):
     import torch
     from huggingface_hub import HfApi
 
     SAMPLING["temperature"] = a.temperature
     torch.manual_seed(1234)
-
     _, hold = load_data()
-    tok, model = load_base()
+    tok, model = load_base()  # l'assertion sur le chat template est faite avec le suffixe par défaut
+    GEN["suffix"], GEN["keep_think"] = SUFFIXES[a.suffix], a.keep_think
+
     if a.adapter != "none":
         from peft import PeftModel
 
@@ -876,7 +931,7 @@ def cmd_eval(a):
         model = model.merge_and_unload()
         print("MERGE dans les poids", next(model.parameters()).dtype, flush=True)
     _, anchors_hold = load_anchors(a.anchors)
-    res, preds = evaluate(model, tok, hold, a.eval_n, tag=f"{a.adapter} x{a.scale} pad={a.pad} drop={a.drop} trunc={a.rank_trunc} merge={a.merge} tpl={a.template} sys={bool(a.system)} T={a.temperature} lines={a.lines}", anchors_hold=anchors_hold if (a.pad != "stress" and a.temperature == 0) else None,
+    res, preds = evaluate(model, tok, hold, a.eval_n, tag=f"{a.adapter} x{a.scale} pad={a.pad} drop={a.drop} trunc={a.rank_trunc} merge={a.merge} tpl={a.template} sys={bool(a.system)} T={a.temperature} lines={a.lines} suffix={a.suffix} keep={a.keep_think}", anchors_hold=anchors_hold if (a.pad != "stress" and a.temperature == 0) else None,
                           guard_n=150, pad=a.pad, x2fr=a.pad != "stress" and not a.template, template=a.template, system=a.system or None)
     if a.adapter == "none":
         user = HfApi().whoami()["name"]
@@ -1143,6 +1198,8 @@ def main():
     e.add_argument("--template", type=int, default=0)
     e.add_argument("--temperature", type=float, default=0.0)
     e.add_argument("--lines", default="")
+    e.add_argument("--suffix", choices=("default", "nothink", "think"), default="default")
+    e.add_argument("--keep-think", action="store_true")
     e.add_argument("--system", default="")
     e.add_argument("--pad", choices=("auto", "exact", "padded", "stress"), default="auto")
     e.set_defaults(fn=cmd_eval)
@@ -1150,6 +1207,11 @@ def main():
     sc_.add_argument("--adapter", required=True)
     sc_.add_argument("--tok-budget", type=int, default=10000)
     sc_.set_defaults(fn=cmd_score)
+    pb = sub.add_parser("probe")
+    pb.add_argument("--adapter", default="none")
+    pb.add_argument("--revision", default="")
+    pb.add_argument("--n", type=int, default=200)
+    pb.set_defaults(fn=cmd_probe)
     g = sub.add_parser("anchors")
     g.add_argument("--scale", type=float, default=1.0)
     g.add_argument("--max-new", type=int, default=96)
