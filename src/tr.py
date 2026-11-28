@@ -224,6 +224,57 @@ def lora_targets(model, modules: str, layers: str = ""):
     return names
 
 
+# ----------------------------------------------------------------------------- contrainte d'espace nul
+def null_bases(model, tok, train, names, n_seq: int, eps: float, kmin: int, seed: int = 0):
+    """Pour chaque module ciblé : base U (d x k) des directions d'entrée qui portent au plus `eps` de l'énergie des
+    activations du modèle de base sur des messages français ordinaires. Aucun texte généré : un message = une phrase
+    française du jeu officiel, la « réponse » = une autre phrase française du jeu officiel."""
+    import torch
+
+    rng = random.Random(seed)
+    fr = sorted({r["fr"] for lg in LANGS for r in train[lg] if 20 <= len(r["fr"]) <= 200})
+    rng.shuffle(fr)
+    seqs = [tok(chat_prompt(fr[2 * i]) + fr[2 * i + 1] + "<|im_end|>", add_special_tokens=False)["input_ids"] for i in range(n_seq)]
+    mods = dict(model.named_modules())
+    cov, cnt, state, hooks = {}, {}, {"mask": None}, []
+
+    def mk(name):
+        def hook(_m, inp):
+            x = inp[0].detach().float()
+            x = x[state["mask"]] if x.dim() == 3 else x
+            cov[name] = cov.get(name, 0) + x.T @ x
+            cnt[name] = cnt.get(name, 0) + x.shape[0]
+        return hook
+
+    for n_ in names:
+        hooks.append(mods[n_].register_forward_pre_hook(mk(n_)))
+    seqs.sort(key=len)
+    with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+        for i in range(0, len(seqs), 32):
+            b = seqs[i:i + 32]
+            L = max(len(x) for x in b)
+            ids = torch.tensor([x + [tok.pad_token_id] * (L - len(x)) for x in b], device="cuda")
+            att = torch.tensor([[1] * len(x) + [0] * (L - len(x)) for x in b], device="cuda")
+            state["mask"] = att.bool()
+            model(input_ids=ids, attention_mask=att)
+    for h_ in hooks:
+        h_.remove()
+    bases, ks = {}, []
+    for n_ in names:
+        ev, V = torch.linalg.eigh((cov[n_] / cnt[n_]).double())  # valeurs propres croissantes
+        frac = torch.cumsum(ev.clamp(min=0), 0) / ev.clamp(min=0).sum()
+        k = max(kmin, int((frac <= eps).sum()))
+        bases[n_] = V[:, :k].float()
+        ks.append((k, V.shape[0]))
+    del cov
+    torch.cuda.empty_cache()
+    by_d = defaultdict(list)
+    for k, d in ks:
+        by_d[d].append(k)
+    print("NULL_SPACE eps", eps, {d: (min(v), sum(v) // len(v), max(v)) for d, v in sorted(by_d.items())}, "positions", max(cnt.values()), flush=True)
+    return bases
+
+
 # ----------------------------------------------------------------------------- vérification (copie du Space)
 def verifier(dossier: Path) -> dict:
     cfg = json.loads((dossier / "adapter_config.json").read_text(encoding="utf-8"))
@@ -636,6 +687,7 @@ def cmd_train(a):
         a.alpha = 2 * a.r
     cfg = LoraConfig(r=a.r, lora_alpha=int(a.alpha) if float(a.alpha).is_integer() else a.alpha, lora_dropout=a.dropout, bias="none", task_type="CAUSAL_LM",
                      target_modules=lora_targets(model, a.modules, a.layers))
+    nbases = null_bases(model, tok, train, cfg.target_modules, a.null_seq, a.null_eps, a.null_kmin) if a.null_eps > 0 else None
     if a.init:  # reprise : on continue l'entraînement d'un adapter existant (mêmes modules, même rang)
         from peft import PeftModel
 
@@ -646,6 +698,16 @@ def cmd_train(a):
     model.print_trainable_parameters()
     core = model.base_model.model
     inner, head = getattr(core, "model", None), getattr(core, "lm_head", None)
+    proj = []  # (lora_A, U) : après chaque pas, lora_A est reprojetée dans l'espace nul
+    if nbases is not None:
+        for name, mod in model.named_modules():
+            if hasattr(mod, "lora_A") and "default" in getattr(mod, "lora_A", {}):
+                key = name.replace("base_model.model.", "", 1)
+                U = nbases[key].to(mod.lora_A["default"].weight.device)
+                A_ = mod.lora_A["default"].weight
+                A_.data = (A_.data @ U) @ U.T
+                proj.append((A_, U))
+        print("NULL_SPACE modules contraints", len(proj), flush=True)
     params = [p for p in model.parameters() if p.requires_grad]
     print("LORA dtype", params[0].dtype, flush=True)
     opt = torch.optim.AdamW(params, lr=a.lr, weight_decay=a.wd, betas=(0.9, 0.999))
@@ -820,6 +882,10 @@ def cmd_train(a):
             torch.nn.utils.clip_grad_norm_(params, 1.0)
             opt.step()
             opt.zero_grad(set_to_none=True)
+            if proj:
+                with torch.no_grad():
+                    for A_, U in proj:
+                        A_.data = (A_.data @ U) @ U.T
             step += 1
             seen_tok += int(att.sum())
             v = loss.item()
@@ -1252,6 +1318,9 @@ def main():
     t.add_argument("--kl", type=float, default=0.0)
     t.add_argument("--kl-front", default="")
     t.add_argument("--src-temp", type=float, default=1.0)
+    t.add_argument("--null-eps", type=float, default=0.0)
+    t.add_argument("--null-seq", type=int, default=800)
+    t.add_argument("--null-kmin", type=int, default=64)
     t.add_argument("--drop-noisy", type=float, default=0.0)
     t.add_argument("--drop-noisy-extra", default="")
     t.add_argument("--noisy-repo", default="TomClv/hk-scores")
