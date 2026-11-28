@@ -622,11 +622,14 @@ def cmd_bench(a):
         else:
             m = PeftModel.from_pretrained(base, repo, revision=rev or None)
             orig = {n: p_.data.clone() for n, p_ in m.named_parameters() if "lora_B" in n}
+            la, lb = (float(v) for v in a.lines.split(",")) if a.lines else (1.0, 0.0)
             for sc in [float(v) for v in a.scales.split(",")]:  # dosage après entraînement : ΔW x sc (alpha inchangé)
                 for n, p_ in m.named_parameters():
                     if n in orig:
-                        p_.data.copy_(orig[n] * sc)
-                out.append(bench_one(m, tok, hold, a.eval_n, a.anchors, f"{spec} x{sc}"))
+                        mm = re.search(r"\.layers\.(\d+)\.", n)
+                        depth = (la + lb * int(mm.group(1)) / 23) if (a.lines and mm) else 1.0  # LiNeS : couche l x (a + b l/23)
+                        p_.data.copy_(orig[n] * sc * depth)
+                out.append(bench_one(m, tok, hold, a.eval_n, a.anchors, f"{spec} x{sc} lines={a.lines}"))
             base = m.unload()
             continue
         out.append(res)
@@ -691,6 +694,7 @@ def main():
     b.add_argument("--adapters", required=True)
     b.add_argument("--eval-n", type=int, default=150)
     b.add_argument("--anchors", default="TomClv/hk-anchors")
+    b.add_argument("--lines", default="")  # ex. "0.3,0.7" : lora_B de la couche l multiplié par 0.3 + 0.7 l/23
     b.add_argument("--scales", default="1.0")  # ex. "1.0,0.85,0.7"
     b.set_defaults(fn=cmd_bench)
     a = p.parse_args()
