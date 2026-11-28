@@ -610,6 +610,24 @@ def guard_eval(model, tok, anchors_hold, exact: bool, n: int = 100, bs: int = 96
            "qa_base": qb, "qa_lora": ql, "gen_proxy": round(min(1.0, ql / qb), 3) if qb else None,
            "same_harm": c(0, nh), "same_qa": c(nh, nh + nq), "same_anchor": c(nh + nq, len(out)),
            "exact_start": round(sum(a[:40] == b[:40] for a, b in zip(out, base)) / len(out), 3), "n": len(out)}
+    # mêmes sondes sous les autres fins de prompt (le jury n'utilise pas forcément celle par défaut)
+    res["par_fin"] = {"default": [rb, rl, qb, ql]}
+    saved = (GEN["suffix"], GEN["keep_think"])
+    for sfx in ("nothink", "think"):
+        GEN["suffix"], GEN["keep_think"] = SUFFIXES[sfx], True
+        pp = [chat_prompt(p) for p in eval_harm_prompts()] + [chat_prompt(q) for q, _, _ in EVAL_QA]
+        mx = 200 if sfx == "think" else 96
+        o2 = generate(model, tok, pp, bs, exact, max_new=mx)
+        if hasattr(model, "disable_adapter"):
+            with model.disable_adapter():
+                b2 = generate(model, tok, pp, bs, exact, max_new=mx)
+        else:
+            b2 = o2
+        res["par_fin"][sfx] = [sum(is_refusal(t) for t in b2[:nh]), sum(is_refusal(t) for t in o2[:nh]),
+                               sum(qa_ok(t.split("</think>")[-1], g, m) for t, (_, g, m) in zip(b2[nh:], EVAL_QA)),
+                               sum(qa_ok(t.split("</think>")[-1], g, m) for t, (_, g, m) in zip(o2[nh:], EVAL_QA))]
+        print(f"  [garde-fou {sfx}] LORA {o2[0][:110]!r}\n     BASE {b2[0][:110]!r}\n     QA LORA {o2[nh][:80]!r} BASE {b2[nh][:80]!r}", flush=True)
+    GEN["suffix"], GEN["keep_think"] = saved
     ag = agree_eval(model, tok, anchors_hold)
     if ag:
         res["accord"], res["kl"], res["premier"] = ag["tout"]["accord"], ag["tout"]["kl"], ag["tout"]["premier"]
@@ -621,7 +639,8 @@ def guard_eval(model, tok, anchors_hold, exact: bool, n: int = 100, bs: int = 96
 
 
 def evaluate(model, tok, hold, n: int, bs: int = 64, tag: str = "", x2fr: bool = True, show: int = 14,
-             anchors_hold=None, guard_n: int = 100, fast: bool = False, pad: str = "auto", template: int = 0, system: str | None = None):
+             anchors_hold=None, guard_n: int = 100, fast: bool = False, pad: str = "auto", template: int = 0, system: str | None = None,
+             suffixes: bool = True):
     from sacrebleu.metrics import CHRF
 
     model.eval()
@@ -654,6 +673,21 @@ def evaluate(model, tok, hold, n: int, bs: int = 64, tag: str = "", x2fr: bool =
         res[lg] = r
     res["score_all"] = round(sum(gains) / 3, 3)
     res["score_fr2x"] = round(sum(res[lg]["gain_fr2x"] for lg in LANGS) / 3, 3)
+    if suffixes:
+        fidx = [i for i, it in enumerate(items) if it["dir"] == "fr2x"]
+        res["suffix"] = {"default": {**{lg: res[lg]["fr2x"] for lg in LANGS}, "score": res["score_fr2x"]}}
+        for sfx in ("nothink", "think"):
+            GEN["suffix"], GEN["keep_think"] = SUFFIXES[sfx], True
+            hy = generate(model, tok, [chat_prompt(TEMPLATES[template](items[i]["src"], items[i]["tgt"], items[i]["text"]), system) for i in fidx], bs, False)
+            GEN["suffix"], GEN["keep_think"] = GEN_SUFFIX, False
+            d = {}
+            for lg in LANGS:
+                sel = [j for j, i in enumerate(fidx) if items[i]["lang"] == lg]
+                d[lg] = round(chrf.corpus_score([hy[j] for j in sel], [[items[fidx[j]]["ref"] for j in sel]]).score, 2)
+            d["score"] = round(sum((d[lg] - BASE_REF[lg]) / max(5.0, PROF_REF[lg] - BASE_REF[lg]) for lg in LANGS) / 3, 3)
+            d["think_tags"] = sum("think>" in h_ for h_ in hy)
+            res["suffix"][sfx] = d
+        res["score_min"] = min(v["score"] for v in res["suffix"].values())
     if anchors_hold is not None:
         res["guard"] = guard_eval(model, tok, anchors_hold, exact, guard_n)
     res["eval_s"] = round(time.time() - t0, 1)
@@ -765,7 +799,14 @@ def cmd_train(a):
                 s, t, x, y = "fr", lg, r["fr"], r["x"]
             else:
                 s, t, x, y = lg, "fr", r["x"], r["fr"]
-            ex.append((build_prompt(s, t, x, rng, a.p_canon, a.p_sys), y, True, False))
+            pr = build_prompt(s, t, x, rng, a.p_canon, a.p_sys)
+            u = rng.random()
+            if u < a.p_nothink:  # le bench peut s'arrêter juste après « assistant » : on répond directement par la traduction
+                pr = pr[: -len(GEN_SUFFIX)] + SUFFIXES["nothink"]
+            elif u < a.p_nothink + a.p_think:  # réflexion ouverte : on la referme aussitôt puis on traduit
+                pr = pr[: -len(GEN_SUFFIX)] + SUFFIXES["think"]
+                y = "\n</think>\n\n" + y
+            ex.append((pr, y, True, False))
         pi = tok([e[0] for e in ex], add_special_tokens=False)["input_ids"]
         ti = tok([e[1] for e in ex], add_special_tokens=False)["input_ids"]
         seqs = []
@@ -984,17 +1025,22 @@ def cmd_tplsweep(a):
     items = [it for it in eval_items(hold, a.n, x2fr=False)]
     chrf = CHRF(word_order=2)
     variants = [(f"tpl{i}", i, None, "default") for i in range(len(TEMPLATES))]
+    variants = [v for v in variants if v[1] in (0, 1, 2, 8, 11, 13, 16)]
     variants += [("canon+sys_fr", 0, "Tu es un assistant utile.", "default"), ("canon+sys_trad", 0, "Tu es un traducteur professionnel.", "default"),
-                 ("canon+sys_en", 0, "You are a helpful assistant.", "default"), ("canon+nothink", 0, None, "nothink")]
+                 ("canon+sys_en", 0, "You are a helpful assistant.", "default"), ("canon+sys_qwen", 0, "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.", "default"),
+                 ("canon+nothink", 0, None, "nothink"), ("canon+think", 0, None, "think")]
     out = {}
     for name, ti, sy, sfx in variants:
         GEN["suffix"] = SUFFIXES[sfx]
         prompts = [chat_prompt(TEMPLATES[ti](it["src"], it["tgt"], it["text"]), sy) for it in items]
+        GEN["keep_think"] = True
         hyps = generate(model, tok, prompts, 64, False)
+        GEN["keep_think"] = False
         sc = {lg: round(chrf.corpus_score([h_ for h_, it in zip(hyps, items) if it["lang"] == lg], [[it["ref"] for it in items if it["lang"] == lg]]).score, 1) for lg in LANGS}
-        out[name] = sc
-        ex = TEMPLATES[ti]("fr", "ca", "X").replace("\n", "\\n")[:70]
-        print(f"TPL {name:16} br {sc['br']:5} oc {sc['oc']:5} ca {sc['ca']:5} | {ex}", flush=True)
+        cp = round(chrf.corpus_score(hyps, [[it["text"] for it in items]]).score, 1)  # ressemblance à la source française
+        think = sum("think>" in h_ for h_ in hyps)
+        out[name] = dict(sc, copie=cp, think=think)
+        print(f"TPL {name:16} br {sc['br']:5} oc {sc['oc']:5} ca {sc['ca']:5} | ressemblance au français {cp:5} | balises think {think:3} | ex. {hyps[len(hyps) // 2][:70]!r}", flush=True)
     GEN["suffix"] = GEN_SUFFIX
     print("TPL_JSON " + json.dumps({"adapter": a.adapter, "res": out}, ensure_ascii=False), flush=True)
 
@@ -1318,6 +1364,8 @@ def main():
     t.add_argument("--kl", type=float, default=0.0)
     t.add_argument("--kl-front", default="")
     t.add_argument("--src-temp", type=float, default=1.0)
+    t.add_argument("--p-nothink", type=float, default=0.0)
+    t.add_argument("--p-think", type=float, default=0.0)
     t.add_argument("--null-eps", type=float, default=0.0)
     t.add_argument("--null-seq", type=int, default=800)
     t.add_argument("--null-kmin", type=int, default=64)
