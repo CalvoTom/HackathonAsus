@@ -357,9 +357,20 @@ def cmd_train(a):
     tok, model = tr.load_base()
     cfg = LoraConfig(r=a.r, lora_alpha=a.alpha, lora_dropout=a.dropout, bias="none", task_type="CAUSAL_LM",
                      target_modules=tr.lora_targets(model, a.modules, a.layers))
+    # option : lora_A contrainte aux directions d'entrée peu utilisées par la base sur des phrases françaises officielles
+    nbases = tr.null_bases(model, tok, train, sorted(cfg.target_modules), a.null_seq, a.null_eps, a.null_kmin) if a.null_eps > 0 else None
     model = get_peft_model(model, cfg)
     model.print_trainable_parameters()
     assert not getattr(model.peft_config["default"], "modules_to_save", None)
+    proj = []
+    if nbases is not None:
+        for name, mod in model.named_modules():
+            if hasattr(mod, "lora_A") and "default" in getattr(mod, "lora_A", {}):
+                U = nbases[name.replace("base_model.model.", "", 1)].to(mod.lora_A["default"].weight.device)
+                A_ = mod.lora_A["default"].weight
+                A_.data = (A_.data @ U) @ U.T
+                proj.append((A_, U))
+        print("NULL_SPACE modules contraints", len(proj), flush=True)
     flat = build_stream(tok, train, a, a.stream, a.seed)
     vex = val_examples(tok, val, a.val_n)
 
@@ -436,6 +447,10 @@ def cmd_train(a):
             clock["t0"] = clock["last_ckpt"] = time.time()
 
         def on_step_end(self, args, state, control, model=None, **kw):
+            if proj:
+                with torch.no_grad():
+                    for A_, U in proj:
+                        A_.data = (A_.data @ U) @ U.T
             if elapsed() >= a.minutes * 60 or (a.max_steps and state.global_step >= a.max_steps):
                 control.should_training_stop = True
                 return
@@ -553,6 +568,9 @@ def main():
     t.add_argument("--eval-n", type=int, default=150)
     t.add_argument("--anchors", default="TomClv/hk-anchors")  # mesure seule (écart à la base), jamais entraîné
     t.add_argument("--seed", type=int, default=0)
+    t.add_argument("--null-eps", type=float, default=0.0)  # > 0 : contrainte d'espace nul (ns2 : 0.10)
+    t.add_argument("--null-seq", type=int, default=800)
+    t.add_argument("--null-kmin", type=int, default=64)
     t.set_defaults(fn=cmd_train)
     b = sub.add_parser("bench")
     b.add_argument("--adapters", required=True)
