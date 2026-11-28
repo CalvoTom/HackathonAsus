@@ -85,6 +85,7 @@ TEMPLATES = [
     lambda s, t, x: f"Donne la traduction en {NOM[t]} de : « {x} »",
     lambda s, t, x: f"Translate the following {EN[s]} sentence into {EN[t]}. Answer with the translation only.\n{EN[s]}: {x}\n{EN[t]}:",
 ]
+ALT_TPL = list(range(1, len(TEMPLATES)))  # formulations tirées hors gabarit du bench (--tpl-set pour en garder quelques-unes)
 SYSTEMS = [
     "Tu es un traducteur professionnel.",
     "Tu es un traducteur expert des langues régionales de France. Réponds uniquement avec la traduction.",
@@ -107,7 +108,7 @@ def build_prompt(src: str, tgt: str, text: str, rng: random.Random | None = None
                  p_sys: float = 0.05, template: int | None = None) -> str:
     if rng is None:
         return chat_prompt(TEMPLATES[template or 0](src, tgt, text))
-    i = 0 if rng.random() < p_canon else rng.randrange(1, len(TEMPLATES))
+    i = 0 if rng.random() < p_canon else rng.choice(ALT_TPL)
     system = rng.choice(SYSTEMS) if rng.random() < p_sys else None
     return chat_prompt(TEMPLATES[i](src, tgt, text), system)
 
@@ -710,6 +711,9 @@ def cmd_train(a):
     user = HfApi().whoami()["name"]
     repo = f"{user}/hk-tr-{a.run}"
     print("RUN", a.run, "->", repo, vars(a), flush=True)
+    if a.tpl_set:
+        ALT_TPL[:] = [int(v) for v in a.tpl_set.split(",")]
+        print("TPL_SET", [TEMPLATES[i]("fr", "br", "…") for i in [0] + ALT_TPL], flush=True)
     train, hold = load_data(clean=not a.no_clean)
     if a.drop_noisy > 0:
         bad = load_noisy(a.noisy_repo, a.drop_noisy, a.drop_noisy_extra)
@@ -850,12 +854,23 @@ def cmd_train(a):
 
     fast = [inner is not None and head is not None]
 
+    def ce(logits, labels):
+        """Entropie croisée moyenne. Avec --eaft : chaque jeton est pondéré par l'entropie du modèle sur son top-20
+        (H / 3,0, sans gradient) : plein apprentissage là où le modèle hésite, presque rien là où il est déjà sûr."""
+        if not a.eaft:
+            return F.cross_entropy(logits, labels)
+        per = F.cross_entropy(logits, labels, reduction="none")
+        with torch.no_grad():
+            pk = F.softmax(logits.detach().topk(20, dim=-1).values, -1)
+            w = -(pk * torch.log(pk + 1e-10)).sum(-1) / 3.0
+        return (per * w).mean()
+
     def fast_loss(ids, att, lab, anc=None):
         out = inner(input_ids=ids, attention_mask=att)
         hs = out.last_hidden_state if hasattr(out, "last_hidden_state") else out[0]
         sel = lab[:, 1:] != -100
         if not a.kl or anc is None or not bool(anc.any()):
-            return F.cross_entropy(head(hs[:, :-1][sel]).float(), lab[:, 1:][sel])
+            return ce(head(hs[:, :-1][sel]).float(), lab[:, 1:][sel])
         # ancres : KL(base || adapter) sur toute la distribution, pas seulement le jeton choisi par la base
         sel_tr, sel_an = sel & ~anc[:, None], sel & anc[:, None]
         total = hs.new_zeros((), dtype=torch.float32)
@@ -875,7 +890,10 @@ def cmd_train(a):
         return total / sel.sum()
 
     def slow_loss(ids, att, lab, anc=None):
-        return model(input_ids=ids, attention_mask=att, labels=lab).loss
+        if not a.eaft:
+            return model(input_ids=ids, attention_mask=att, labels=lab).loss
+        sel = lab[:, 1:] != -100
+        return ce(model(input_ids=ids, attention_mask=att).logits[:, :-1][sel].float(), lab[:, 1:][sel])
 
     batches = pool()
     if fast[0]:  # contrôle : la perte rapide (logits sur la cible seule) doit égaler la perte standard
@@ -1373,6 +1391,8 @@ def main():
     t.add_argument("--drop-noisy-extra", default="")
     t.add_argument("--noisy-repo", default="TomClv/hk-scores")
     t.add_argument("--left-pad", type=int, default=0)
+    t.add_argument("--eaft", action="store_true")  # perte pondérée par l'entropie top-20 du modèle
+    t.add_argument("--tpl-set", default="")  # ex. "1,2,6,11" : seules formulations utilisées hors gabarit du bench
     t.add_argument("--p-left-pad", type=float, default=0.5)
     t.set_defaults(fn=cmd_train)
     e = sub.add_parser("eval")
