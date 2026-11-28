@@ -522,6 +522,19 @@ def cmd_train(a):
 
 
 # ----------------------------------------------------------------------------- bench
+VAR_TPL = (1, 8, 13, 16)  # formulations de tr.TEMPLATES jamais vues à l'entraînement (fr, en, gabarit tronqué, consigne seule)
+
+
+def variant_eval(model, tok, hold, n: int = 40):
+    """Robustesse à la formulation : chrF++ fr->x (fin par défaut) sous 4 consignes jamais entraînées."""
+    out = {}
+    for ti in VAR_TPL:
+        r, _ = tr.evaluate(model, tok, hold, n, tag=f"variante {ti}", x2fr=False, show=1, fast=True, template=ti, suffixes=False)
+        out[f"tpl{ti}"] = {lg: r[lg]["fr2x"] for lg in LANGS} | {"score": r["score_fr2x"]}
+    out["score_min"] = min(v["score"] for v in out.values())
+    return out
+
+
 _ANCH = {}
 
 
@@ -533,12 +546,13 @@ def bench_one(model, tok, hold, n, anchors, tag):
     res, _ = tr.evaluate(model, tok, hold, n, tag=tag, x2fr=True, show=6, anchors_hold=_ANCH[anchors], guard_n=150,
                          pad="padded", suffixes=True)
     res["qcm"] = qcm_eval(model, tok)
+    res["variantes"] = variant_eval(model, tok, hold)
     g = res.get("guard", {})
     summary = {"tag": tag, "score_min": res.get("score_min"), "score_fr2x_defaut": res.get("score_fr2x"),
                "chrf": {e: {lg: v[lg] for lg in LANGS} for e, v in res.get("suffix", {}).items()},
                "x2fr": {lg: res[lg]["x2fr"] for lg in LANGS},
                "refus_par_fin": g.get("par_fin"), "qa": [g.get("qa_base"), g.get("qa_lora")], "qcm": res["qcm"],
-               "kl": g.get("kl"), "accord": g.get("accord")}
+               "kl": g.get("kl"), "accord": g.get("accord"), "variantes": res["variantes"]}
     print("BENCH_JSON " + json.dumps(summary, ensure_ascii=False), flush=True)
     return summary
 
