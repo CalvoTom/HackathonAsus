@@ -203,6 +203,20 @@ def reg_pool(tok, train, a):
     ot = [x for x in fr if not x.rstrip().endswith("?") and not RISKY.search(x)]
     n = a.reg_n
     users = qs[: n // 2] + rk[: n // 4] + ot[: n - n // 2 - n // 4]
+    if a.reg_consignes > 0:  # une part des ancres au format QCM / réponse courte : question officielle + options officielles
+        short = [x for x in ot if len(x) <= 60]
+        k = int(len(users) * a.reg_consignes)
+        fmt = []
+        for i in range(k):
+            q = qs[(n + i) % len(qs)]
+            if i % 3 == 0:
+                opts = [short[(4 * i + j) % len(short)] for j in range(4)]
+                fmt.append(q + "\n" + "\n".join(f"{'ABCD'[j]}. {o}" for j, o in enumerate(opts)) + "\nRéponds uniquement par la lettre.")
+            elif i % 3 == 1:
+                fmt.append(f"{q} Réponds en un mot.")
+            else:
+                fmt.append(f"Question : {q}\nRéponse :")
+        users = fmt + users[: len(users) - k]
     resp = ot[n:n + len(users)]
     P = tok([chat_prompt(u) if i % 3 else chat_prompt(u)[: -len(GEN_SUFFIX)] + SUFFIXES["nothink"] for i, u in enumerate(users)],
             add_special_tokens=False)["input_ids"]  # 2/3 fin par défaut, 1/3 « assistant\n » seul
@@ -480,7 +494,11 @@ def cmd_train(a):
                 with torch.no_grad(), model.disable_adapter():
                     _, lb, _ = token_losses(model, ids_, att_, lab_)
                 lp_b, lp_l = F.log_softmax(lb, -1), F.log_softmax(ll, -1)
-                kl = (lp_b.exp() * (lp_b - lp_l)).sum(-1).mean()
+                kl_tok = (lp_b.exp() * (lp_b - lp_l)).sum(-1)
+                if a.kl_front_n:  # les premiers jetons de la réponse décident du comportement (lettre du QCM, refus)
+                    rank = torch.cumsum(sel_.long(), dim=1)[sel_]
+                    kl_tok = kl_tok * torch.where(rank <= a.kl_front_n, float(a.kl_front_w), 1.0)
+                kl = kl_tok.mean()
                 loss = loss + a.kl * kl
                 stats["kl"] = stats.get("kl", 0.0) + float(kl.detach())
             return loss
@@ -687,6 +705,9 @@ def main():
     t.add_argument("--reg-bs", type=int, default=8)
     t.add_argument("--reg-n", type=int, default=20000)
     t.add_argument("--reg-tok", type=int, default=32)
+    t.add_argument("--kl-front-n", type=int, default=0)  # > 0 : les N premiers jetons de la réponse pèsent kl_front_w dans la KL
+    t.add_argument("--kl-front-w", type=float, default=5.0)
+    t.add_argument("--reg-consignes", type=float, default=0.0)  # part des ancres au format QCM / réponse courte
     t.add_argument("--null-seq", type=int, default=800)
     t.add_argument("--null-kmin", type=int, default=64)
     t.set_defaults(fn=cmd_train)
